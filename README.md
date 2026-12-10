@@ -21,7 +21,9 @@ If `cloudflared` is installed, a Cloudflare quick tunnel is started automaticall
 ## Features
 
 - Play / pause / stop / previous / next / seek, live-synced to every connected browser
+- Loop and random order - see the current mode and change it: loop off, loop the playlist, or repeat one item, and random on or off
 - Playlist modal - view what's queued, skip to a track, remove tracks, clear, multi-select for bulk removal
+- Undo - removed tracks go into a shared history, so anyone can put back a removal or a clear, whole or item by item
 - File browser - let guests browse directories you've whitelisted and queue files, with search, list/grid views, extension grouping, and multi-select. Off by default
 - Resume prompts - reopening a partially-watched item asks whether to resume or start over
 - Nicknames - guests can pick a name; a roster modal shows who's connected and for how long
@@ -82,7 +84,7 @@ On startup it will:
 6. Check the bridge is alive and answering, then print the share link
 
 ```
-vlc-control 0.6.0 (<commit hash><"+" if files are modified>)
+vlc-control 0.7.0 (<commit hash><"+" if files are modified>)
 Installed:  10 Aug 2026, 07:20 (2 hours ago)
 Updated:    09 Aug 2026, 09:17 (1 day ago)
 
@@ -110,12 +112,13 @@ How much of that you see is up to you. `[status] show` in the config lists what 
 | `paths` | Where it's installed and where it was installed from |
 | `seats` | Seat limit and grace period |
 | `runtime` | Python and cloudflared versions |
+| `names` | How hard nicknames are checked (`[names] filter`) |
 | `token` | The bare token line (the local URL already contains it) |
 | `steps` | Progress lines while VLC, the bridge and the tunnel start up |
 | `ready` | The config path and log file list at the end |
 | `logkey` | One line explaining the `+`, `-`, `*`, `~`, `!` and `x` tags in the live log |
 
-`paths`, `seats` and `runtime` are the three left out by default. Once you know the tags off by heart, `logkey` is the next one most people drop. Whatever you remove, the local URL, the share link, `[OK] Running` and the Ctrl+C hint always print, along with any warning or error, since without those you'd have no link to hand out and no way to tell it had finished starting. `show = []` gets you exactly that and nothing else.
+`paths`, `seats`, `runtime` and `names` are the four left out by default. Once you know the tags off by heart, `logkey` is the next one most people drop. Whatever you remove, the local URL, the share link, `[OK] Running` and the Ctrl+C hint always print, along with any warning or error, since without those you'd have no link to hand out and no way to tell it had finished starting. `show = []` gets you exactly that and nothing else.
 
 **CLI options:**
 
@@ -165,9 +168,11 @@ Everything lives in one file: `~/.config/vlc-control/config.toml`. It's heavily 
 | Section | What it controls |
 | ------- | ---------------- |
 | `[system]` | Server port, seats and grace period, VLC connection/launch, tunnel mode, logging, client identity, action debounce. Never sent to guests. |
+| `[names]` | What guests can call themselves. `filter = "standard"` refuses slurs, hate, sexual terms and shapes, and strong swearing; `"strict"` adds mild swearing, innuendo, violence, drink and smoking and limits symbols, for rooms with kids; `"off"` skips the word lists. The lists are split up so you can switch them on and off (slurs, hate, sexual, profanity, other languages and more) and add your own in `~/.config/vlc-control/filters/`. Nicknames are always cleaned of invisible characters and terminal codes, and can't pass as another guest, lookalike letters included. `protected_names` sets how hard `Host`, `VLC` and `System` are guarded: only as the whole name (the default), as a word anywhere in a name, or not at all. Only the symbol rules are sent to guests, so the nickname box can say what's allowed. |
 | `[status]` | Which version/install details the runner prints to the console on startup. Host-side only. |
+| `[logging]` | How the live console log reads, such as how many names a bulk add or remove lists before "and N more". Host-side only, the log file always keeps every name. |
 | `[file_browse]` | Whether guests can browse files at all, which directories, allowed extensions, blacklists. All enforced server-side. |
-| `[features]` | Feature switches. Flags marked `[server]` in the file (seeking, playlist control) block the API call itself, not just the button. |
+| `[features]` | Feature switches. Flags marked `[server]` in the file (seeking, playlist control, undo, loop, random order) block the API call itself, not just the button. |
 | `[layout]` | Show/hide individual UI sections - purely visual. |
 | `[buttons]` | Show/hide individual buttons - purely visual, use `[features]` to actually block an action. |
 | `[ui]` | Title, subtitle, and footer text guests see. |
@@ -203,6 +208,7 @@ Off by default. When enabled, guests can only see what you explicitly allow:
 - `auto` - expose the folder of the currently-playing file without revealing its real path
 - `extensions` - anything not in the list is hidden entirely
 - `blacklist_dirs` / `blacklist_terms` - hide directories and names you never want shown
+- `auto_blacklist` - whether the now-playing folder still opens when the playing file is somewhere blacklisted: `hide`, `allow` (lifts only what that file matched) or `ignore`
 
 All of it is validated server-side - path traversal is blocked and full paths never leave your machine, guests only ever see paths relative to a root.
 
@@ -217,6 +223,8 @@ These work when the browser window is focused and `keyboard_events` is enabled:
 | `Space` | Play / Pause |
 | `N` | Next track |
 | `P` | Previous track |
+| `L` | Cycle the loop mode: off, all, one |
+| `R` | Turn random order on / off |
 | `Q` | Open / close the playlist |
 | `U` | Open the undo history (also works inside the playlist) |
 | `Shift+U` | Put back the most recent removal |
@@ -274,6 +282,17 @@ tomli (Python < 3.11 only)
 Installed automatically into a venv by `install.sh`.
 
 Optional: `cloudflared` for tunnel support, `wl-copy`/`xclip` for clipboard auto-copy.
+
+---
+
+## Acknowledgements
+
+The nickname filter's word lists were written with AI, then added to by hand and tuned and scored against two public ones, both MIT licensed:
+
+- [Surge AI's profanity list](https://github.com/surge-ai/profanity)
+- [dsojevic's profanity-list](https://github.com/dsojevic/profanity-list)
+
+Neither is bundled here. They were the yardstick for what the filter should catch.
 
 ---
 

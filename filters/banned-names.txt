@@ -1,0 +1,21 @@
+# Nicknames nobody can take, matched against the whole name.
+# Case, spacing, punctuation and lookalike letters don't get around it: "a d m i n", "ADMIN!" and "Аdmin" with a Cyrillic A all count.
+# Host, VLC and System are guarded on their own, see protected_names in config.toml.
+# None of this applies when filter is "off" in config.toml.
+#
+# Don't edit this copy, it's replaced on every reinstall.
+# To add your own, put a banned-names.txt in ~/.config/vlc-control/filters/ (it adds to this one),
+# or start that file with a "#@ replace" line to use it instead of this one.
+# [names] banned in config.toml adds to both.
+
+Admin
+Administrator
+Server
+Moderator
+Mod
+Owner
+Everyone
+Nobody
+Guest
+Unknown
+You

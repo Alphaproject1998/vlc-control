@@ -1,0 +1,248 @@
+# Abuse: telling someone to kill themselves, rape, child abuse, incest and bestiality, mass violence.
+#
+# One entry per line, and the stars decide how it matches:
+#   word      the whole word, plurals included ("cock" catches "Big Cock", "BigCock" and "cocks" but not "Hancock")
+#   word*     a word starting with it
+#   *word     a word ending with it
+#   *word*    anywhere inside a word ("micropenis")
+#   **word**  anywhere at all, even across spaces ("kill your self"), so only for ones two clean words never spell
+#   !word     a clean word, and it takes the same stars: a match that sits inside it doesn't count, so "!cocktail*" lets "Cocktail" and "Cocktailbar" past cock*, while "Cocktailcunt" is still caught by cunt
+#   8=D       anything with a symbol, emoji, number or _ in it is matched as written, anywhere in the name ("🖕", "(.)(.)")
+#             A - or ' isn't a symbol here, it splits words like a space ("jerk-off" is two words), and a clean word can't have a symbol in it.
+#   re:...    a regular expression, written in lower case, searched in the name with accents and lookalike letters taken off, for shapes that can be any length ("8=+D")
+# Two or more words ("white power", "!cock a doodle doo") match when they sit side by side in the name.
+# Case, accents, lookalike letters and the usual swaps (0 for o, 3 for e, $ for s and so on) never get around a word entry.
+# Neither do words spelled out a letter at a time ("p.e.n.i.s"), stretched out ("fuuuck"), starred out ("c*nt") or ending in z ("boobz").
+# In symbol entries and re: patterns every kind of bracket reads as ( ), and dots, bullets and rings as a full stop, so "(.)(.)" covers "( • )( • )" too.
+#
+# Entries count in both modes until a "#@ standard" or "#@ strict" line, which limits what follows to filter = "standard" or "strict" in config.toml.
+# "#@ both" goes back to counting in both.
+#
+# Don't edit this copy, it's replaced on every reinstall.
+# A file with the same name in ~/.config/vlc-control/filters/badwords/ adds to it, or replaces it if that file starts with a "#@ replace" line.
+# Which lists are switched on is badword_lists in config.toml.
+
+# Telling someone to kill themselves
+kys
+k y s
+**killyourself**
+**killurself**
+**killyaself**
+**killyoself**
+**killyurself**
+**killyerself**
+**killyouself**
+**killuself**
+**killyourselves**
+**killurselves**
+**kilyourself**
+**kilurself**
+**kilyaself**
+**kilyoself**
+**kilyurself**
+**kilyerself**
+**kilyouself**
+**kiluself**
+**kilyourselves**
+**kilurselves**
+**unaliveyourself**
+**unaliveurself**
+**unaliveyaself**
+**unaliveyoself**
+**unaliveyurself**
+**unaliveyerself**
+**unaliveyouself**
+**unaliveuself**
+**unaliveyourselves**
+**unaliveurselves**
+**neckyourself**
+**neckurself**
+**neckyaself**
+**neckyoself**
+**neckyurself**
+**neckyerself**
+**neckyouself**
+**neckuself**
+**neckyourselves**
+**neckurselves**
+**hangyourself**
+**hangurself**
+**hangyaself**
+**hangyoself**
+**hangyurself**
+**hangyerself**
+**hangyouself**
+**hanguself**
+**hangyourselves**
+**hangurselves**
+**ropeyourself**
+**ropeurself**
+**ropeyaself**
+**ropeyoself**
+**ropeyurself**
+**ropeyerself**
+**ropeyouself**
+**ropeuself**
+**ropeyourselves**
+**ropeurselves**
+**cutyourself**
+**cuturself**
+**cutyaself**
+**cutyoself**
+**cutyurself**
+**cutyerself**
+**cutyouself**
+**cutuself**
+**cutyourselves**
+**cuturselves**
+**shootyourself**
+**shooturself**
+**shootyaself**
+**shootyoself**
+**shootyurself**
+**shootyerself**
+**shootyouself**
+**shootuself**
+**shootyourselves**
+**shooturselves**
+**stabyourself**
+**staburself**
+**stabyaself**
+**stabyoself**
+**stabyurself**
+**stabyerself**
+**stabyouself**
+**stabuself**
+**stabyourselves**
+**staburselves**
+**endyourself**
+**endurself**
+**endyaself**
+**endyoself**
+**endyurself**
+**endyerself**
+**endyouself**
+**enduself**
+**endyourselves**
+**endurselves**
+**offyourself**
+**offurself**
+**offyaself**
+**offyoself**
+**offyurself**
+**offyerself**
+**offyouself**
+**offuself**
+**offyourselves**
+**offurselves**
+**jumpoffabridge**
+**jumpoffacliff**
+**slityourwrists**
+**slitwrist**
+**drinkbleach**
+**dieinafire**
+**dyeinafire**
+**dieinfire**
+**dyeinfire**
+**dieinahole**
+**dyeinahole**
+**hopeyoudie**
+**hopeudie**
+**hopeyadie**
+an hero
+anhero
+
+# Rape
+rape
+raped
+raping
+rapey
+**grapeyou**
+**rapeyou**
+**illrapeyou**
+rapist
+molest
+molested
+molester
+molesting
+molestation
+**childmolester**
+**daterape**
+roofied
+
+# Children
+paedo*
+pedo
+peado
+peedo
+pedobear
+pedophile*
+pedophilia
+pedofile*
+nonce
+diddler
+**kiddiddler**
+**kiddydiddler**
+**kiddiediddler**
+**kiddiefiddler**
+**kiddyfiddler**
+**kiddytouch**
+**kiddietouch**
+child predator
+**childpredator**
+pdf file
+minor attracted
+**childporn**
+**kiddieporn**
+**kiddyporn**
+loli
+lolicon
+shotacon
+cunny
+**jailbait**
+barely legal
+**barelylegal**
+nambla
+
+# Incest, animals, the dead
+incest*
+bestiality
+beastiality
+zoophil*
+necrophil*
+
+!kysz
+
+# Mass violence
+**schoolshooter**
+school shooter
+**schoolshooting**
+school shooting
+**massshooter**
+mass shooter
+**suicidebomber**
+suicide bomber
+
+#@ strict
+# Shota is a common Japanese first name and Lolita a Spanish one, so they only count here.
+shota
+lolita
+grope
+groped
+groper
+groping
+diddy party
+diddyparty
+unalive
+suicide
+suicidal
+kms
+go die
+groomer
+underage
+**selfharm**
+self harm
+snuff
+wife beater
+roofie
+raper

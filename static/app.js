@@ -28,6 +28,8 @@ window.uiConfig = window.uiConfig || {
         showVersion: true,
         showPlaylist: true,
         showPlaylistPrevNext: true,
+        playbackModesPosition: "auto",
+        showPlaybackModesInPlaylist: false,
         showPlaylistProgressEntries: true,
         showPlaylistProgressTime: true,
         showPlaylistProgressTimeResume: true,
@@ -50,6 +52,8 @@ window.uiConfig = window.uiConfig || {
         clearPlaylist: true,
         removeTrack: true,
         undoRemove: true,
+        loop: true,
+        random: true,
         addFile: true,
         playFile: true
     },
@@ -63,6 +67,8 @@ window.uiConfig = window.uiConfig || {
         removePrompt: true,
         playlistUndo: true,
         undoPrompt: true,
+        loopControl: true,
+        randomControl: true,
         playlistSelectMulti: true,
         fileBrowserSelectMulti: true
     },
@@ -199,7 +205,8 @@ function applyUiConfigToDom(){
     if (wsChip) wsChip.style.display = (layout.showWsStatus === false) ? "none" : "";
 
     const nicknameMaxLength = Number(window.uiConfig.config?.nicknameMaxLength) || 24;
-    if (clientNicknameInput) clientNicknameInput.maxLength = nicknameMaxLength;
+    nicknameMaxChars = nicknameMaxLength;
+    if (clientNicknameInput) clientNicknameInput.maxLength = nicknameMaxLength * 8;
     const nicknameLabelHint = document.querySelector(".client-nickname-label small");
     if (nicknameLabelHint) nicknameLabelHint.textContent = `${nicknameMaxLength} characters`;
 
@@ -243,7 +250,7 @@ function applyUiConfigToDom(){
     if (lf) lf.textContent = `+${jump}s`;
 
     const showIcons = !(layout.showIcons === false);
-    document.querySelectorAll(".grid button, #btnPlaylistAddFiles, #btnPlaylistUndo").forEach(btn => {
+    document.querySelectorAll(".grid button:not(.mode-toggle), #btnPlaylistAddFiles, #btnPlaylistUndo").forEach(btn => {
         const first = btn.childNodes && btn.childNodes.length ? btn.childNodes[0] : null;
         if (first && first.nodeType === Node.TEXT_NODE){
             if (btn.dataset.iconText === undefined){
@@ -266,6 +273,7 @@ function applyUiConfigToDom(){
         ["btnPrev","btnNext"],
         ["btnBack","btnFwd"],
     ]);
+    placeModeToggles();
 
     const canRemove = playlistControl && !(buttonsConfig.removeTrack === false);
     const canAdd = playlistControl && !(buttonsConfig.addFile === false);
@@ -368,7 +376,7 @@ function setUiBusy(on, label){
         el.disabled = !!on;
     }
 
-    document.querySelectorAll(".modal button:not([aria-label='Close'])").forEach(btn => { btn.disabled = !!on; });
+    document.querySelectorAll(".modal button:not([aria-label='Close']):not(.mode-toggle)").forEach(btn => { btn.disabled = !!on; });
     const playlistModalEl = document.getElementById("playlistModal");
     if (playlistModalEl) playlistModalEl.classList.toggle("busy", !!on);
     const fileBrowserModalEl = document.getElementById("fileBrowserModal");
@@ -494,7 +502,7 @@ function randomId(){
     return (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2) + Date.now());
 }
 let cid = localStorage.getItem(CID_KEY);
-if (!cid){
+if (!cid || !/^[A-Za-z0-9_-]{1,64}$/.test(cid)){
     cid = randomId();
     localStorage.setItem(CID_KEY, cid);
 }
@@ -647,6 +655,7 @@ if (clockEl){
 function lockUI(reason, cooldownSec=0){
     sid = "";
     setControlsBusy(true);
+    renderModeButtons();
     if (seekBarEl) seekBarEl.disabled = true;
 
     closePlaylist();
@@ -704,6 +713,7 @@ function unlockUI(){
     const fileBrowserModalEl = document.getElementById("fileBrowserModal");
     if (fileBrowserModalEl) fileBrowserModalEl.classList.remove("busy");
     updatePlayPauseButtonFromState((lastStatus && lastStatus.state) || "unknown");
+    renderModeButtons();
 }
 
 function applyStatus(status){
@@ -758,6 +768,8 @@ function applyStatus(status){
         updateSeekFill();
     }
 
+    settleModePending();
+    renderModeButtons();
     updatePrevNextHints();
     if (newState !== prevState) renderPlaylist();
 }
@@ -886,6 +898,144 @@ if (btnStop)   btnStop.addEventListener("click", () => sendApiCommand("stop"));
 if (btnBack) btnBack.addEventListener("click", () => seekBy(-getSeekJumpBy()));
 if (btnFwd)  btnFwd.addEventListener("click", () => seekBy(getSeekJumpBy()));
 
+const LOOP_MODES = ["off", "all", "one"];
+const LOOP_MODE_HINTS = {
+    off: "Loop is off, playback stops after the last item",
+    all: "Looping the whole playlist",
+    one: "Repeating the current item",
+};
+const MODE_OPS = new Set(["loop", "random"]);
+const _modePending = new Map();
+const _narrowScreen = window.matchMedia("(max-width: 520px)");
+
+function createModeToggle(name){
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "mode-toggle";
+    toggle.dataset.mode = name;
+    const iconEl = document.createElement("span");
+    iconEl.className = "mode-icon";
+    toggle.appendChild(iconEl);
+    toggle.addEventListener("click", name === "loop" ? cycleLoopMode : toggleRandomMode);
+    return toggle;
+}
+
+const _mainModeToggles = { loop: createModeToggle("loop"), random: createModeToggle("random") };
+const _playlistModeToggles = { loop: createModeToggle("loop"), random: createModeToggle("random") };
+const _allModeToggles = [...Object.values(_mainModeToggles), ...Object.values(_playlistModeToggles)];
+
+function playbackModesFromStatus(status){
+    const loop = status.repeat ? "one" : status.loop ? "all" : "off";
+    return { loop, random: status.random ? "on" : "off" };
+}
+
+function currentPlaybackModes(){
+    const modes = playbackModesFromStatus(lastStatus || {});
+    for (const [name, pending] of _modePending) modes[name] = pending.value;
+    return modes;
+}
+
+function clearModePending(name){
+    const pending = _modePending.get(name);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    _modePending.delete(name);
+}
+
+function settleModePending(){
+    const actual = playbackModesFromStatus(lastStatus || {});
+    for (const [name, pending] of _modePending){
+        if (actual[name] === pending.value) clearModePending(name);
+    }
+}
+
+function modeControlAllowed(name){
+    const features = window.uiConfig.features || {};
+    return name === "loop" ? !(features.loopControl === false) : !(features.randomControl === false);
+}
+
+function placeModeToggles(){
+    const layout = window.uiConfig.layout || {};
+    const buttonsConfig = window.uiConfig.buttons || {};
+    const position = String(layout.playbackModesPosition || "auto").toLowerCase();
+    const resolved = position === "auto" ? (_narrowScreen.matches ? "label" : "chips") : position;
+    const slotIds = {
+        label: ["modeSlotLabel", "modeSlotLabel"],
+        chips: ["modeSlotChips", "modeSlotChips"],
+        playlist: ["modeSlotPlaylistStart", "modeSlotPlaylistEnd"],
+    }[resolved];
+    const showInPlaylist = layout.showPlaybackModesInPlaylist === true;
+    const playlistSlot = document.getElementById("modeSlotPlaylistModal");
+
+    ["loop", "random"].forEach((name, index) => {
+        const shown = !(buttonsConfig[name] === false);
+        const mainToggle = _mainModeToggles[name];
+        const mainSlot = slotIds ? document.getElementById(slotIds[index]) : null;
+        if (shown && mainSlot) mainSlot.appendChild(mainToggle);
+        else mainToggle.remove();
+
+        const playlistToggle = _playlistModeToggles[name];
+        if (shown && showInPlaylist && playlistSlot) playlistSlot.appendChild(playlistToggle);
+        else playlistToggle.remove();
+    });
+
+    const playlistRow = document.getElementById("playlistRow");
+    if (playlistRow){
+        const rowUsed = btnPlaylist?.style.display !== "none" || playlistRow.querySelector(".mode-toggle");
+        playlistRow.style.display = rowUsed ? "" : "none";
+        setClass(playlistRow, "with-modes", !!playlistRow.querySelector(".mode-toggle"));
+    }
+    renderModeButtons();
+}
+
+_narrowScreen.addEventListener("change", placeModeToggles);
+
+function renderModeToggle(toggle, modes){
+    const name = toggle.dataset.mode;
+    const value = modes[name];
+    const on = value !== "off";
+    const icon = name === "loop" ? (value === "one" ? "🔂" : "🔁") : "🔀";
+    const hint = name === "loop"
+        ? LOOP_MODE_HINTS[value]
+        : (on ? "Playing in random order" : "Playing in playlist order");
+    const allowed = modeControlAllowed(name);
+    const title = allowed ? hint : `${hint} (only the host can change this)`;
+
+    setText(toggle.querySelector(".mode-icon"), icon);
+    setAttrIfChanged(toggle, "aria-pressed", on ? "true" : "false");
+    setAttrIfChanged(toggle, "aria-label", title);
+    if (toggle.title !== title) toggle.title = title;
+    const disabled = !sid || !allowed;
+    if (toggle.disabled !== disabled) toggle.disabled = disabled;
+}
+
+function renderModeButtons(){
+    const modes = currentPlaybackModes();
+    for (const toggle of _allModeToggles) renderModeToggle(toggle, modes);
+}
+
+function setPlaybackMode(name, value){
+    if (!sid || !modeControlAllowed(name)) return;
+    if (!wsSend(name, { val: value })) return;
+    clearModePending(name);
+    const timer = setTimeout(() => {
+        _modePending.delete(name);
+        renderModeButtons();
+    }, 2500);
+    _modePending.set(name, { value, timer });
+    renderModeButtons();
+    updatePrevNextHints();
+}
+
+function cycleLoopMode(){
+    const current = currentPlaybackModes().loop;
+    setPlaybackMode("loop", LOOP_MODES[(LOOP_MODES.indexOf(current) + 1) % LOOP_MODES.length]);
+}
+
+function toggleRandomMode(){
+    setPlaybackMode("random", currentPlaybackModes().random === "on" ? "off" : "on");
+}
+
 //TODO: Improve modal display, fade/animation?
 //TODO: Global modal handler.
 let playlistItems = [];
@@ -925,9 +1075,73 @@ function updatePlaylistCountChip(){
     if (playlistCountChip.title !== title) playlistCountChip.title = title;
 }
 
+const _backLayers = [];
+let _backHistoryDepth = 0;
+let _backRewinding = false;
+let _backSyncQueued = false;
+
+history.replaceState({ backDepth: 0 }, "");
+
+function _syncBackHistory(){
+    _backSyncQueued = false;
+    if (_backRewinding) return;
+    const wanted = _backLayers.length;
+    if (wanted < _backHistoryDepth){
+        _backRewinding = true;
+        history.go(wanted - _backHistoryDepth);
+        return;
+    }
+    while (_backHistoryDepth < wanted){
+        _backHistoryDepth++;
+        history.pushState({ backDepth: _backHistoryDepth }, "");
+    }
+}
+
+function _queueBackSync(){
+    if (_backSyncQueued) return;
+    _backSyncQueued = true;
+    queueMicrotask(_syncBackHistory);
+}
+
+function pushBackLayer(name, onBack, view){
+    if (!view && _backLayers.some(layer => layer.name === name)) return;
+    _backLayers.push({ name, onBack, view });
+    _queueBackSync();
+}
+
+function dropBackLayers(test){
+    const before = _backLayers.length;
+    for (let i = _backLayers.length - 1; i >= 0; i--){
+        if (test(_backLayers[i])) _backLayers.splice(i, 1);
+    }
+    if (_backLayers.length !== before) _queueBackSync();
+}
+
+function releaseBackLayer(name){
+    dropBackLayers(layer => layer.name === name);
+}
+
+function hasBackLayer(name){
+    return _backLayers.some(layer => layer.name === name);
+}
+
+window.addEventListener("popstate", (e) => {
+    _backHistoryDepth = Number(e.state?.backDepth) || 0;
+    if (_backRewinding){
+        _backRewinding = false;
+        _syncBackHistory();
+        return;
+    }
+    const handlers = new Set();
+    while (_backLayers.length > _backHistoryDepth) handlers.add(_backLayers.pop().onBack);
+    for (const onBack of handlers) onBack();
+    _syncBackHistory();
+});
+
 function openPlaylist() {
     if(!playlistModal) return;
     playlistModal.hidden = false;
+    pushBackLayer("playlist", closePlaylist);
     if (_cmdLock) setModalLoading(document.getElementById("playlistModalBody"), "Working…");
     else if (!playlistLoaded) setModalLoading(document.getElementById("playlistModalBody"), "Loading playlist…");
     if (isKeyboardInput()) requestAnimationFrame(() => focusFirstPlaylistItem());
@@ -936,6 +1150,7 @@ function closePlaylist() {
     if(!playlistModal) return;
     playlistModal.hidden = true;
     if (playlistMultiActive) exitPlaylistMulti();
+    releaseBackLayer("playlist");
 }
 function isPlaylistOpen(){ return playlistModal && !playlistModal.hidden; }
 
@@ -1082,7 +1297,9 @@ function updatePrevNextHints() {
     if (showHints){
         const count = playlistItems.length;
         const currentIndex = playlistItems.findIndex(it => it.isCurrent);
-        const random = !!(window.__lastStatus && window.__lastStatus.random);
+        // const random = !!(window.__lastStatus && window.__lastStatus.random);
+        const modes = currentPlaybackModes();
+        const random = modes.random === "on";
 
         if (random && count > 0 && currentIndex >= 0){
             prevTitle = "Previous: (random)";
@@ -1092,8 +1309,11 @@ function updatePrevNextHints() {
             const nextItem = (currentIndex === count - 1) ? playlistItems[0] : playlistItems[currentIndex + 1];
             const prevWraps = (currentIndex === 0);
             const nextWraps = (currentIndex === count - 1);
-            prevTitle = `Previous: ${prevItem.name}${prevWraps ? " (wrap to end)" : ""}`;
-            nextTitle = `Next: ${nextItem.name}${nextWraps ? " (wrap to start)" : ""}`;
+            // prevTitle = `Previous: ${prevItem.name}${prevWraps ? " (wrap to end)" : ""}`;
+            // nextTitle = `Next: ${nextItem.name}${nextWraps ? " (wrap to start)" : ""}`;
+            const wraps = modes.loop === "all";
+            prevTitle = prevWraps && !wraps ? "Previous: nothing before this" : `Previous: ${prevItem.name}${prevWraps ? " (wrap to end)" : ""}`;
+            nextTitle = nextWraps && !wraps ? "Next: nothing after this" : `Next: ${nextItem.name}${nextWraps ? " (wrap to start)" : ""}`;
         }
     }
 
@@ -1289,10 +1509,12 @@ function enterPlaylistMulti(){
     if (playlistMultiselectCheckEl) playlistMultiselectCheckEl.checked = true;
     if (playlistItemsEl) playlistItemsEl.classList.add("multiselect-active");
     updatePlaylistMultiToolbar();
+    pushBackLayer("playlistMulti", exitPlaylistMulti);
 }
 
 function exitPlaylistMulti(){
     playlistMultiActive = false;
+    releaseBackLayer("playlistMulti");
     playlistSelected.clear();
     if (playlistMultiselectCheckEl) playlistMultiselectCheckEl.checked = false;
     if (playlistItemsEl) playlistItemsEl.classList.remove("multiselect-active");
@@ -1468,12 +1690,14 @@ function openResumeModal(item){
     resumeBody.appendChild(nameEl);
     resumeBody.appendChild(msg);
     resumeModal.hidden = false;
+    pushBackLayer("resume", () => closeResumeModal("cancel"));
     if (isKeyboardInput()) requestAnimationFrame(() => { if (btnResumeContinue) btnResumeContinue.focus(); });
     return new Promise((resolve) => { resumeResolver = resolve; });
 }
 
 function closeResumeModal(choice){
     resumeModal.hidden = true;
+    releaseBackLayer("resume");
     const resolver = resumeResolver;
     resumeResolver = null;
     if(resolver) resolver(choice);
@@ -1498,8 +1722,12 @@ const btnClientsClose = document.getElementById("btnClientsClose");
 const clientNicknameInput = document.getElementById("clientNicknameInput");
 const btnClientNicknameSave = document.getElementById("btnClientNicknameSave");
 const clientNicknameError = document.getElementById("clientNicknameError");
+const clientNicknameRules = document.getElementById("clientNicknameRules");
+let nicknameRules = { symbols: "any", allowed: "", emoji: true };
+let nicknameMaxChars = 24;
 let clientRoster = [];
 const clientRosterMap = new Map();
+let clientRosterRun = null;
 let clientsModalIsFirstConnect = false;
 let clientsModalPendingSave = false;
 
@@ -1508,12 +1736,12 @@ let clientRosterTicker = null;
 function mergeClientRoster(newList){
     const seen = new Set();
     for (const entry of newList){
-        seen.add(entry.cid);
-        clientRosterMap.set(entry.cid, { ...entry, disconnected: false });
+        seen.add(entry.key);
+        clientRosterMap.set(entry.key, { ...entry, disconnected: false });
     }
-    for (const [existingCid, existingEntry] of clientRosterMap){
-        if (!seen.has(existingCid) && !existingEntry.disconnected){
-            clientRosterMap.set(existingCid, {
+    for (const [existingKey, existingEntry] of clientRosterMap){
+        if (!seen.has(existingKey) && !existingEntry.disconnected){
+            clientRosterMap.set(existingKey, {
                 ...existingEntry,
                 reserved: false,
                 disconnected: true,
@@ -1579,8 +1807,8 @@ const clientRosterRowEls = new Map();
 function buildClientRosterRow(entry){
     const li = document.createElement("li");
     li.className = "client-roster-item";
-    li.dataset.cid = entry.cid;
-    if (entry.cid === cid) li.classList.add("is-you");
+    li.dataset.key = entry.key;
+    if (entry.you) li.classList.add("is-you");
 
     const dot = document.createElement("span");
     dot.className = "client-roster-status-dot";
@@ -1592,8 +1820,9 @@ function buildClientRosterRow(entry){
     const nameRow = document.createElement("div");
     nameRow.className = "client-roster-name";
     const nameText = document.createElement("span");
+    nameText.className = "client-roster-name-text";
     nameRow.appendChild(nameText);
-    if (entry.cid === cid){
+    if (entry.you){
         const youBadge = document.createElement("span");
         youBadge.className = "client-roster-you-badge";
         youBadge.textContent = "you";
@@ -1615,14 +1844,14 @@ function updateClientRosterRow(li, entry, nowSec){
     const dot = li.querySelector(".client-roster-status-dot");
     setClass(dot, "is-reserved", isReserved);
 
-    const nameText = li.querySelector(".client-roster-name span");
+    const nameText = li.querySelector(".client-roster-name-text");
     setText(nameText, entry.identity);
 
     const meta = li.querySelector(".client-roster-meta");
     setText(meta, rosterMetaText(entry, nowSec));
     const title = rosterTitleText(entry);
     if (meta.title !== title) meta.title = title;
-    clientRosterRowEls.set(entry.cid, meta);
+    clientRosterRowEls.set(entry.key, meta);
 }
 
 function renderClientRoster(){
@@ -1630,20 +1859,20 @@ function renderClientRoster(){
 
     const existing = new Map();
     for (const li of Array.from(clientRosterEl.children)){
-        if (li.dataset && li.dataset.cid) existing.set(li.dataset.cid, li);
+        if (li.dataset && li.dataset.key) existing.set(li.dataset.key, li);
     }
 
     const seen = new Set();
     let cursor = clientRosterEl.firstChild;
 
     for (const entry of clientRoster){
-        seen.add(entry.cid);
-        let li = existing.get(entry.cid);
+        seen.add(entry.key);
+        let li = existing.get(entry.key);
         if (!li){
             li = buildClientRosterRow(entry);
             if (cursor) clientRosterEl.insertBefore(li, cursor);
             else clientRosterEl.appendChild(li);
-            existing.set(entry.cid, li);
+            existing.set(entry.key, li);
         } else if (cursor !== li){
             clientRosterEl.insertBefore(li, cursor);
         }
@@ -1651,15 +1880,15 @@ function renderClientRoster(){
         cursor = li.nextSibling;
     }
 
-    for (const [rowCid, li] of existing){
-        if (!seen.has(rowCid)){
+    for (const [rowKey, li] of existing){
+        if (!seen.has(rowKey)){
             li.remove();
-            clientRosterRowEls.delete(rowCid);
+            clientRosterRowEls.delete(rowKey);
         }
     }
 
     if (document.activeElement !== clientNicknameInput){
-        const mine = clientRoster.find(entry => entry.cid === cid);
+        const mine = clientRoster.find(entry => entry.you && !entry.disconnected);
         clientNicknameInput.value = (mine && mine.nickname) || "";
     }
 }
@@ -1667,7 +1896,7 @@ function renderClientRoster(){
 function tickClientRosterTimes(){
     const nowSec = serverNowSec();
     for (const entry of clientRoster){
-        const meta = clientRosterRowEls.get(entry.cid);
+        const meta = clientRosterRowEls.get(entry.key);
         if (meta) meta.textContent = rosterMetaText(entry, nowSec);
     }
 }
@@ -1686,16 +1915,68 @@ function stopClientRosterTicker(){
     clientRosterTicker = null;
 }
 
-function openClientsModal(showHint, nicknameTaken){
+function isolateName(name){
+    return `\u2068${name}\u2069`;
+}
+
+function spacedSymbols(symbols){
+    return Array.from(symbols).join(" ");
+}
+
+function nicknameRefusalText(refusal){
+    switch (refusal.reason){
+        case "taken": return "That nickname is already taken";
+        case "reserved":
+            if (refusal.actor === "name") return "Host, VLC and System can't be used as a nickname";
+            return refusal.actor ? "Host, VLC and System can't be part of a nickname" : "That name is reserved";
+        case "list": return refusal.list ? `That nickname isn't allowed, it matches the ${refusal.list} list` : "That nickname isn't allowed";
+        case "symbols":
+            if (nicknameRules.symbols !== "any") return "The symbols in that nickname don't fit the rules above";
+            return refusal.allowed
+                ? `Only letters, numbers, spaces and ${spacedSymbols(refusal.allowed)} work here, one at a time`
+                : "Only letters, numbers and spaces work here";
+        case "emoji":
+            if (nicknameRules.emoji === false) return "That nickname has emoji in it";
+            return "Emoji can't be used in nicknames here";
+        case "alphabets": return "Keep each word to one alphabet";
+    }
+    return {
+        "nickname taken": "That nickname is already taken",
+        "nickname not allowed": "That nickname isn't allowed",
+    }[refusal.message] || "Something went wrong";
+}
+
+function renderNicknameRules(){
+    if (!clientNicknameRules) return;
+    const parts = [];
+    if (nicknameRules.symbols === "limited" && nicknameRules.allowed){
+        parts.push(`Letters, numbers, spaces and ${spacedSymbols(nicknameRules.allowed)}, one symbol at a time.`);
+    } else if (nicknameRules.symbols !== "any"){
+        parts.push("Letters, numbers and spaces only.");
+    }
+    if (nicknameRules.emoji === false) parts.push("No emoji.");
+    setText(clientNicknameRules, parts.join(" "));
+    clientNicknameRules.hidden = parts.length === 0;
+}
+
+function openClientsModal(showHint, lastNicknameRefusal){
     clientNicknameError.hidden = true;
     clientsModalIsFirstConnect = showHint;
     clientsModalPendingSave = false;
     clientsModalHint.hidden = !showHint;
-    clientsModalHint.textContent = nicknameTaken
-        ? "Someone else has the nickname you last used - pick a new one."
+    const lastNicknameBanned = !!lastNicknameRefusal?.reason && lastNicknameRefusal.reason !== "taken";
+    clientsModalHint.textContent = lastNicknameBanned
+        ? "Your last nickname isn't allowed here, pick another."
+        : lastNicknameRefusal
+        ? "Your last nickname can't be used right now, pick another."
         : "Set a nickname so others can see who's who (optional).";
+    if (lastNicknameBanned){
+        clientNicknameError.textContent = nicknameRefusalText(lastNicknameRefusal);
+        clientNicknameError.hidden = false;
+    }
     renderClientRoster();
     clientsModal.hidden = false;
+    if (!showHint) pushBackLayer("clients", closeClientsModal);
     startClientRosterTicker();
     if (isKeyboardInput()) requestAnimationFrame(() => clientNicknameInput.focus());
 }
@@ -1704,6 +1985,7 @@ function closeClientsModal(){
     clientsModal.hidden = true;
     clientsModalPendingSave = false;
     stopClientRosterTicker();
+    releaseBackLayer("clients");
     localStorage.setItem(NICKNAME_PROMPTED_KEY, "1");
 }
 
@@ -1712,9 +1994,44 @@ function isClientsOpen(){ return clientsModal && !clientsModal.hidden; }
 let nicknameSavePending = false;
 let nicknameSaveValue = "";
 
+// the same count the bridge makes: accents, skin tones and the hidden parts of a flag or a family emoji don't add to it
+function nicknameVisibleLength(text){
+    let length = 0;
+    for (const ch of text.replace(/\s+/g, " ")){
+        if (!/[\p{M}\p{Cf}\u{1F3FB}-\u{1F3FF}]/u.test(ch)) length++;
+    }
+    return length;
+}
+
+function flashNicknameLimit(){
+	clientNicknameInput.classList.remove("at-limit");
+	void clientNicknameInput.offsetWidth;
+	clientNicknameInput.classList.add("at-limit");
+}
+
+function limitNicknameLength(){
+	const value = clientNicknameInput.value;
+	if (nicknameVisibleLength(value) <= nicknameMaxChars) return;
+	const caret = clientNicknameInput.selectionStart;
+	const before = Array.from(value.slice(0, caret));
+	const after = value.slice(caret);
+	while (before.length && nicknameVisibleLength(before.join("") + after) > nicknameMaxChars){
+		before.pop();
+	}
+	const kept = before.join("").replace(/\u200d+$/, "");
+	clientNicknameInput.value = kept + after;
+	clientNicknameInput.setSelectionRange(kept.length, kept.length);
+	flashNicknameLimit();
+}
+
 function saveClientNickname(){
     const nickname = clientNicknameInput.value.trim();
     clientNicknameError.hidden = true;
+    if (nicknameVisibleLength(nickname) > nicknameMaxChars){
+        clientNicknameError.textContent = `Keep it to ${nicknameMaxChars} characters`;
+        clientNicknameError.hidden = false;
+        return;
+    }
     if (!wsSend("set_nickname", { nickname })){
         clientNicknameError.textContent = "Not connected to the host";
         clientNicknameError.hidden = false;
@@ -1731,6 +2048,15 @@ btnClientNicknameSave.addEventListener("click", saveClientNickname);
 clientNicknameInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter"){ e.preventDefault(); saveClientNickname(); }
 });
+clientNicknameInput.addEventListener("input", (e) => {
+	if (e.isComposing){
+		if (nicknameVisibleLength(clientNicknameInput.value) > nicknameMaxChars) flashNicknameLimit();
+		return;
+	}
+	limitNicknameLength();
+});
+clientNicknameInput.addEventListener("compositionend", limitNicknameLength);
+clientNicknameInput.addEventListener("animationend", () => clientNicknameInput.classList.remove("at-limit"));
 clientsModal.addEventListener("click", (e) => {
     if (isBackdropClick(clientsModal, e)) closeClientsModal();
 });
@@ -1801,7 +2127,7 @@ function undoRecordListText(record){
 }
 
 function undoRecordTitle(record){
-    return `${undoRecordSummary(record)}, by ${record.who} at ${formatClock(record.at)}:\n${undoRecordListText(record)}`;
+    return `${undoRecordSummary(record)}, by ${isolateName(record.who)} at ${formatClock(record.at)}:\n${undoRecordListText(record)}`;
 }
 
 function undoRestorableKeys(record, inPlaylist = new Set(playlistItems.map(it => it.uri))){
@@ -1831,7 +2157,7 @@ function renderUndoButton(){
     const newest = undoRecords[undoRecords.length - 1];
     const count = undoRecords.length;
     let title = "";
-    if (show && newest) title = `${count} removal${count !== 1 ? "s" : ""} can be put back. Latest: ${undoRecordSummary(newest)}, by ${newest.who}`;
+    if (show && newest) title = `${count} removal${count !== 1 ? "s" : ""} can be put back. Latest: ${undoRecordSummary(newest)}, by ${isolateName(newest.who)}`;
     else if (show) title = "Nothing to undo yet";
     if (btnPlaylistUndo.style.display !== display) btnPlaylistUndo.style.display = display;
     if (btnPlaylistUndo.title !== title) btnPlaylistUndo.title = title;
@@ -1888,12 +2214,14 @@ function openUndoModal(){
     if (!undoModal || !playlistUndoAvailable()) return;
     pruneUndoSelection();
     undoModal.hidden = false;
+    pushBackLayer("undo", closeUndoModal);
     renderUndoModal();
     if (isKeyboardInput()) requestAnimationFrame(() => undoRecordsEl?.querySelector("input:not(:disabled)")?.focus());
 }
 function closeUndoModal(){
     if (!undoModal) return;
     undoModal.hidden = true;
+    releaseBackLayer("undo");
 }
 function isUndoOpen(){ return undoModal && !undoModal.hidden; }
 
@@ -2011,7 +2339,7 @@ function syncUndoRecordEl(li, record, inPlaylist){
 
     const backCount = record.items.length - restorable.length;
     setUndoText(li.querySelector(".undo-record-summary"), undoRecordSummary(record));
-    setUndoText(li.querySelector(".undo-record-meta"), `${record.who} at ${formatClock(record.at)}${backCount ? `, ${backCount} already back` : ""}`);
+    setUndoText(li.querySelector(".undo-record-meta"), `${isolateName(record.who)} at ${formatClock(record.at)}${backCount ? `, ${backCount} already back` : ""}`);
     li.classList.toggle("is-mine", !!record.mine);
     const main = li.querySelector(".undo-record-main");
     const recordTitle = undoRecordTitle(record);
@@ -2296,6 +2624,7 @@ function openFileBrowser(){
     if (!fileBrowserModal) return;
     if (window.uiConfig.features?.fileBrowser === false) return;
     fileBrowserModal.hidden = false;
+    pushBackLayer("fileBrowser", closeFileBrowser);
     fileBrowserState = { rootId: null, rootLabel: "", path: "", entries: [], roots: [] };
     if (fileBrowserSearchEl) fileBrowserSearchEl.value = "";
     applyFileBrowserViewMode();
@@ -2307,6 +2636,8 @@ function closeFileBrowser(){
     if (!fileBrowserModal) return;
     fileBrowserModal.hidden = true;
     if (fileBrowserMultiActive) exitFileBrowserMulti();
+    releaseBackLayer("fileBrowserDir");
+    releaseBackLayer("fileBrowser");
 }
 function isFileBrowserOpen(){ return fileBrowserModal && !fileBrowserModal.hidden; }
 
@@ -2361,6 +2692,7 @@ async function loadFileBrowserRoots(){
             fileBrowserState.path = "";
             fileBrowserState.entries = fileBrowserState.roots.map(x => ({ name: x.label, type: "root", rootId: x.id }));
             renderFileBrowser();
+            syncFileBrowserBackLayers();
         }
     }catch(e){
         console.error("roots load failed", e);
@@ -2411,6 +2743,7 @@ async function loadFileBrowserDirectory(rootId, path){
         fileBrowserState.entries = Array.isArray(data.entries) ? data.entries : [];
         if (fileBrowserMultiActive) fileBrowserSelected.clear();
         renderFileBrowser();
+        syncFileBrowserBackLayers();
     }catch(e){
         console.error("dir load failed", e);
         showToast("Couldn't open that folder", "err");
@@ -2705,10 +3038,12 @@ function enterFileBrowserMulti(){
     if (fileBrowserMultiselectCheckEl) fileBrowserMultiselectCheckEl.checked = true;
     if (fileBrowserItemsEl) fileBrowserItemsEl.classList.add("multiselect-active");
     updateFileBrowserMultiToolbar();
+    pushBackLayer("fileBrowserMulti", exitFileBrowserMulti);
 }
 
 function exitFileBrowserMulti(){
     fileBrowserMultiActive = false;
+    releaseBackLayer("fileBrowserMulti");
     fileBrowserSelected.clear();
     if (fileBrowserMultiselectCheckEl) fileBrowserMultiselectCheckEl.checked = false;
     if (fileBrowserItemsEl) fileBrowserItemsEl.classList.remove("multiselect-active");
@@ -3035,6 +3370,33 @@ function fileBrowserGoBack(){
     loadFileBrowserDirectory(fileBrowserState.rootId, fileBrowserParentPath(fileBrowserState.path));
 }
 
+function fileBrowserViewDepth(){
+    if (!fileBrowserState.rootId) return 0;
+    const segments = (fileBrowserState.path || "").split("/").filter(Boolean).length;
+    return segments + (fileBrowserState.roots.length > 1 ? 1 : 0);
+}
+
+function syncFileBrowserBackLayers(){
+    if (!isFileBrowserOpen()) return;
+    const { rootId, path } = fileBrowserState;
+    const depth = fileBrowserViewDepth();
+    dropBackLayers(layer => layer.name === "fileBrowserDir" && (
+        layer.view.depth > depth
+        || (layer.view.depth === depth && (layer.view.rootId !== rootId || layer.view.path !== path))
+    ));
+    if (depth === 0) return;
+    if (_backLayers.some(layer => layer.name === "fileBrowserDir" && layer.view.depth === depth)) return;
+    pushBackLayer("fileBrowserDir", restoreFileBrowserView, { rootId, path, depth });
+}
+
+function restoreFileBrowserView(){
+    if (!hasBackLayer("fileBrowser")) return;
+    const top = _backLayers.findLast(layer => layer.name === "fileBrowserDir");
+    if (top) loadFileBrowserDirectory(top.view.rootId, top.view.path);
+    else if (fileBrowserState.roots.length > 1) loadFileBrowserRoots();
+    else if (fileBrowserState.roots.length) loadFileBrowserDirectory(fileBrowserState.roots[0].id, "");
+}
+
 if (btnPlaylistAddFiles) btnPlaylistAddFiles.addEventListener("click", openFileBrowser);
 if (btnFileBrowserClose) btnFileBrowserClose.addEventListener("click", closeFileBrowser);
 if (btnFileBrowserView) btnFileBrowserView.addEventListener("click", () => {
@@ -3172,14 +3534,17 @@ function connectWS(){
             }
 
             if (msg.type === "cmd_ack"){
+                if (MODE_OPS.has(msg.op)) return;
                 if (_cmdLock && (_cmdLock.expect === "state" || _cmdLock.expect === "nav")) _unlockCommand();
                 return;
             }
 
             if (msg.type === "nickname_ok"){
                 nicknameSavePending = false;
-                localStorage.setItem(NICKNAME_KEY, nicknameSaveValue);
-                showToast(nicknameSaveValue ? `Nickname set: ${nicknameSaveValue}` : "Nickname cleared", "ok");
+                const savedNickname = msg.nickname ?? nicknameSaveValue;
+                localStorage.setItem(NICKNAME_KEY, savedNickname);
+                if (clientNicknameInput.value.trim() === nicknameSaveValue) clientNicknameInput.value = savedNickname;
+                showToast(savedNickname ? `Nickname set: ${isolateName(savedNickname)}` : "Nickname cleared", "ok");
                 if (clientsModalPendingSave && isClientsOpen()) closeClientsModal();
             }
 
@@ -3187,12 +3552,15 @@ function connectWS(){
                 if (msg.op === "set_nickname"){
                     clientsModalPendingSave = false;
                     nicknameSavePending = false;
-                    const friendly = msg.message === "nickname taken" ? "That nickname is already taken" : "Something went wrong";
-                    clientNicknameError.textContent = friendly;
+                    clientNicknameError.textContent = nicknameRefusalText(msg);
                     clientNicknameError.hidden = false;
                     return;
                 }
-                if (_cmdLock) {
+                if (MODE_OPS.has(msg.op)){
+                    clearModePending(msg.op);
+                    renderModeButtons();
+                    updatePrevNextHints();
+                } else if (_cmdLock) {
                     if (_cmdLock.expect === "seek") _optimisticSeekSec = null;
                     _unlockCommand();
                 }
@@ -3202,9 +3570,12 @@ function connectWS(){
                     "nothing to skip to": "Nothing to skip to",
                     "playlist control not allowed": "Playlist control is disabled",
                     "playlist undo not allowed": "Undo is disabled",
+                    "loop control not allowed": "Changing the loop mode is disabled",
+                    "random control not allowed": "Changing random order is disabled",
                     "nothing to undo": "Nothing to undo",
                     "already restored": "That's already back in the playlist",
                     "undo gone": "That's already been put back, or it aged out of the history",
+                    "vlc unreachable": "VLC is not responding",
                     "id required": "Something went wrong",
                     "val required": "Something went wrong",
                     "unknown op": "Something went wrong",
@@ -3245,7 +3616,20 @@ function connectWS(){
                 stopPolling();
                 unlockUI();
                 refreshStatusOnce();
-                if (msg.nickname_conflict) openClientsModal(true, true);
+                if (msg.names){
+                    nicknameRules = msg.names;
+                    renderNicknameRules();
+                }
+                // every roster key is new after a bridge restart, so the old rows would hang about as strangers who left
+                if (msg.roster_run && msg.roster_run !== clientRosterRun){
+                    if (clientRosterRun !== null) clientRosterMap.clear();
+                    clientRosterRun = msg.roster_run;
+                }
+                const lastNicknameRefusal = msg.nickname_refusal || (msg.nickname_conflict ? { reason: "taken" } : null);
+                // taken can clear up once the other guest leaves, nothing else will until the host changes the rules
+                if (lastNicknameRefusal && lastNicknameRefusal.reason !== "taken") localStorage.removeItem(NICKNAME_KEY);
+                // if (msg.nickname_conflict) openClientsModal(true, true);
+                if (lastNicknameRefusal) openClientsModal(true, lastNicknameRefusal);
                 else if (!localStorage.getItem(NICKNAME_PROMPTED_KEY)) openClientsModal(true);
                 return;
             }
@@ -3320,6 +3704,14 @@ function setupKeyboardShortcuts(){
         }
         if (key === "p" || key === "P"){
             sendApiCommand("prev");
+            return;
+        }
+        if (key === "l" || key === "L"){
+            cycleLoopMode();
+            return;
+        }
+        if (key === "r" || key === "R"){
+            toggleRandomMode();
             return;
         }
         if (key === "q" || key === "Q"){

@@ -58,6 +58,7 @@ http_access_log = false
 
 # How to identify a client in logs/console when they haven't set a nickname.
 # numeric - join order, C1/C2/... (default) | cid - full client id | short_cid - first 6 chars | ip - remote address
+# Guests see the C1/C2 numbers in place of an ip or a full cid, since one is private and the other would let anyone connect as that guest.
 client_id_style = "numeric"
 
 # Max length for guest nicknames
@@ -72,6 +73,81 @@ undo_history_size = 20
 # Otherwise one buffered client is chosen at random.
 # 0 disables buffering - commands execute immediately, first-come-first-served.
 action_debounce_ms = 250
+
+
+# ── Names ─────────────────────────────────────────────────────────────────────
+# What guests can call themselves. All of it is checked on the server: guests never see the lists, only the symbol and emoji rules, so the nickname box can say what's allowed.
+# Whatever is set here, every nickname is cleaned before anyone sees it: invisible and control characters, terminal escape codes and text-direction tricks are stripped, and accents stacked into a tower are cut down.
+# Nobody can pass as anyone else in the room either, lookalike letters included, and protected_names below decides how hard Host, VLC and System are guarded.
+
+[names]
+# How hard nicknames are checked against the word lists.
+#   "off"       no word lists or banned names. The cleanup, the impersonation checks and the symbol, emoji and alphabet settings below still apply.
+#   "standard"  refuses what nearly everyone would call offensive: slurs, hate, abuse, sexual terms and shapes, strong swearing and insults (other languages too), drugs
+#               Tries hard not to refuse real names, so a mild word gets through now and then.
+#   "strict"    the idea is for rooms with kids, or anyone who'd rather not see any of it.
+#               Adds mild swearing, innuendo, violence, drink, smoking, everyday drug words and crude slang, and by default allows only a few symbols (see symbols below).
+#               Expect it to refuse some innocent names too ("Cream Pie", "Blue Tit", "Cocky") and plenty of gamer tags ("Killer", "Assassin").
+# true and false work too, as "standard" and "off".
+filter = "standard"
+
+# Host, VLC and System are what the log calls things no guest did, so a guest named one of them would read like you, VLC or the bridge itself.
+#   "word"  refused as a word anywhere in a name ("The Host", "VLC Fan", "Solar System"), inside other words is fine (Ghost, Ecosystem)
+#   "name"  refused only as the whole name, so "Solar System", "Host Malone" and "System32" are fine and "System" isn't
+#   "off"   not guarded at all, a guest can be called Host
+# "word" and "name" both see through the usual tricks: lookalike letters, digits for letters, spacing, stretching and symbols ("Ηοѕt", "H0st", "H o s t", "Hoooost", "Host ✓").
+# This applies whatever filter is set to, and allow can't lift it.
+# true and false work too, as "word" and "off".
+protected_names = "name"
+
+# What a nickname can contain besides letters, numbers and spaces.
+#   "auto"     "any" on standard and off, "limited" on strict
+#   "any"      any symbol, and unless filter is "off" the word lists still catch the rude shapes
+#   "limited"  only the ones in allowed_symbols, never two in a row, so there's nothing to draw with
+#   "none"     no symbols at all
+# "limited" and "none" also turn fancy-text letters (𝓑𝓸𝓫, ⓑⓞⓑ, fullwidth) into plain ones.
+symbols = "auto"
+allowed_symbols = "-_.'’!?&"
+
+# Emoji in nicknames. The word lists still catch the rude ones, and strict catches more of them (🍆, 🍑, 💦).
+emoji = true
+
+# Refuse a word that mixes alphabets, like "Ivаn" with a Cyrillic а.
+# Lookalike letters are matched against the lists and the other names in the room either way, this refuses them outright.
+#   "auto" refuses on strict and allows otherwise, or set "allow" or "refuse"
+mixed_alphabets = "auto"
+
+# Tell a guest which list their nickname matched ("it matches the sexual list"). Left off, they're only told it isn't allowed.
+# The host's log and console name the list either way, never the refused name itself.
+show_matched_list = false
+
+# The lists themselves live in the install's filters/ folder: banned-names.txt for whole names, one file per word list in filters/badwords/ with the match rules at the top of each, and lookalikes.txt for the letters that pass for others.
+# Your own file with the same name in ~/.config/vlc-control/filters/ (or filters/badwords/) adds to the shipped one, or replaces it if it starts with a "#@ replace" line.
+
+# Which word lists are switched on, by file name without the .txt. The shipped ones:
+#   slurs: racial, homophobic, transphobic and ableist slurs, a few languages
+#   hate: nazi and white power terms, Holocaust jokes and denial, calls to kill a whole group, terror groups
+#   abuse: telling someone to kill themselves, rape, child abuse, incest and bestiality, mass violence
+#   sexual: body parts, sex acts, porn, kink, and the shapes and emoji for them
+#   profanity: strong swearing
+#   insults: crude insults aimed at a person
+#   international: swearing in other languages
+#   drugs: hard drugs and drug slang, plus weed, vapes and cigarettes on strict
+#   suggestive: flirty and nudity words (strict only)
+#   violence: kill, murder, guns (strict only)
+#   alcohol: beer, vodka, drunk (strict only)
+#   mild: crap, bloody, idiot (mostly strict only)
+# "all" is every list there is, your own included, and a name with a minus in front leaves that one out: ["all", "-drugs"] is everything but drugs.
+# A file of your own in ~/.config/vlc-control/filters/badwords/ under a new name is a new list, picked up by "all" or switched on by name.
+badword_lists = ["all"]
+
+# These two add to whatever the files say, in the same format, and always apply unless filter is "off":
+banned = []
+badwords = []
+
+# Names let through even when a list, the banned names or the symbol, emoji and alphabet rules would refuse them, e.g. allow = ["Dick"] for a friend called Dick.
+# Matched against the whole name, so a friend called Dick Smith needs "Dick Smith". Host, VLC and System can't be allowed, see protected_names for those.
+allow = []
 
 
 # ── Startup status ────────────────────────────────────────────────────────────
@@ -91,6 +167,7 @@ action_debounce_ms = 250
 #   paths     - install directory and the source it was installed from
 #   seats     - seat limit and grace period
 #   runtime   - python and cloudflared versions
+#   names     - how hard nicknames are checked, the filter setting under [names]
 #
 # The rest of the startup output:
 #   token     - the bare token line (the local URL already contains it)
@@ -101,6 +178,16 @@ action_debounce_ms = 250
 # So does the "waiting for the tunnel URL" line, but only if the tunnel is actually slow to answer:
 # a silent wait with nothing on screen is the one thing that always needs explaining.
 show = ["version", "installed", "updated", "stale", "token", "steps", "ready", "logkey"]
+
+
+# ── Console log ───────────────────────────────────────────────────────────────
+# How the live log in the runner's console reads. Host-side only.
+# The log file in log_dir always keeps the full detail, whatever is set here.
+
+[logging]
+# How many names a bulk add, remove or undo lists under its count, one per line, before "and N more".
+# 0 lists every one.
+item_preview = 3
 
 
 # ── File browser ──────────────────────────────────────────────────────────────
@@ -120,6 +207,15 @@ auto = true
 # Allow navigating into subdirectories of the auto-exposed folder.
 # false (default) = flat view, files in that one directory only
 auto_recursive = false
+
+# What the now-playing folder does when the playing file sits somewhere the blacklist covers.
+#   hide   - no now-playing folder at all, the blacklist wins
+#   allow  - the folder shows, and the blacklist entries the playing file matched are lifted inside it.
+#            Everything else in the blacklist still applies.
+#            Handy for a show you keep hidden but want guests to queue the next episodes of while it's on.
+#   ignore - the folder shows with no blacklist applied inside it at all (default)
+# Only the now-playing folder is affected; browsing the same place through dirs still follows the blacklist.
+auto_blacklist = "ignore"
 
 # Explicit root directories guests can browse.
 # Append /* to a path to allow navigating its subdirectories.
@@ -171,6 +267,14 @@ playlist_undo = true
 # Confirm before the quick undos (the toast's Undo button and Shift+U).
 # The undo history modal does not ask.
 undo_prompt = true
+
+# [server] Allow clients to change the loop mode: off, loop the whole playlist, or repeat the current item.
+# Off still shows the current mode, the toggle just can't change it
+loop_control = true
+
+# [server] Allow clients to turn random order on and off.
+# Off still shows whether it's on, the toggle just can't change it
+random_control = true
 
 # Enable keyboard shortcuts in the browser (space=play/pause, arrows=seek, etc.)
 keyboard_events = true
@@ -225,6 +329,15 @@ show_version = true
 show_playlist = true
 # Show previous/next track names in button tooltips
 show_playlist_prev_next = true
+# Where the small loop and random order toggles sit on the main screen:
+#   auto     - next to "Now playing" on phones, in the status chips on wider screens
+#   label    - next to "Now playing"
+#   chips    - in the status chips
+#   playlist - either side of the Playlist button
+#   none     - not on the main screen
+playback_modes_position = "auto"
+# Also show the loop and random order toggles in the playlist's header
+show_playback_modes_in_playlist = false
 # Track count chip on the playlist button
 show_playlist_progress_entries = true
 # Progress timestamps (e.g. "4:12 / 1:23:45") on playlist rows
@@ -264,6 +377,8 @@ playlist = true       # open playlist button
 clear_playlist = true # clear all tracks button inside the playlist modal
 remove_track = true   # per-row remove button inside the playlist modal
 undo_remove = true    # undo history button inside the playlist modal
+loop = true           # loop toggle (off / all / one), also shows the current mode
+random = true         # random order toggle, also shows whether it's on
 add_file = true       # add-to-playlist button on file browser entries
 play_file = true      # play-now button on file browser entries
 

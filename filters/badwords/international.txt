@@ -1,0 +1,319 @@
+# Swearing in other languages, grouped by language. Slurs in other languages are in slurs.txt.
+#
+# One entry per line, and the stars decide how it matches:
+#   word      the whole word, plurals included ("cock" catches "Big Cock", "BigCock" and "cocks" but not "Hancock")
+#   word*     a word starting with it
+#   *word     a word ending with it
+#   *word*    anywhere inside a word ("micropenis")
+#   **word**  anywhere at all, even across spaces ("kill your self"), so only for ones two clean words never spell
+#   !word     a clean word, and it takes the same stars: a match that sits inside it doesn't count, so "!cocktail*" lets "Cocktail" and "Cocktailbar" past cock*, while "Cocktailcunt" is still caught by cunt
+#   8=D       anything with a symbol, emoji, number or _ in it is matched as written, anywhere in the name ("🖕", "(.)(.)")
+#             A - or ' isn't a symbol here, it splits words like a space ("jerk-off" is two words), and a clean word can't have a symbol in it.
+#   re:...    a regular expression, written in lower case, searched in the name with accents and lookalike letters taken off, for shapes that can be any length ("8=+D")
+# Two or more words ("white power", "!cock a doodle doo") match when they sit side by side in the name.
+# Case, accents, lookalike letters and the usual swaps (0 for o, 3 for e, $ for s and so on) never get around a word entry.
+# Neither do words spelled out a letter at a time ("p.e.n.i.s"), stretched out ("fuuuck"), starred out ("c*nt") or ending in z ("boobz").
+# In symbol entries and re: patterns every kind of bracket reads as ( ), and dots, bullets and rings as a full stop, so "(.)(.)" covers "( • )( • )" too.
+#
+# Entries count in both modes until a "#@ standard" or "#@ strict" line, which limits what follows to filter = "standard" or "strict" in config.toml.
+# "#@ both" goes back to counting in both.
+#
+# Don't edit this copy, it's replaced on every reinstall.
+# A file with the same name in ~/.config/vlc-control/filters/badwords/ adds to it, or replaces it if that file starts with a "#@ replace" line.
+# Which lists are switched on is badword_lists in config.toml.
+
+# Spanish
+puta
+puto
+**hijodeputa**
+hijo de puta
+*hijueputa*
+*malparido*
+mierda
+cabron
+cabrona
+pendejo
+pendeja
+joder
+jodete
+chinga
+chingada
+chingado
+chingar
+**chingatumadre**
+**conchatumadre**
+culero
+gilipollas
+gilipolla
+**mamaguevo**
+**mamahuevo**
+**mamabicho**
+**chupapija**
+chupa pija
+tetas
+
+# Portuguese
+caralho
+foda
+fodase
+**filhodaputa**
+filho da puta
+buceta
+xoxota
+piroca
+cuzao
+arrombado
+**vaitomarnocu**
+pau no cu
+merda
+
+# French
+merde
+putain
+connard
+connasse
+salope
+encule
+enculer
+pute
+nique
+!pique nique
+**niquetamere**
+**filsdepute**
+batard
+branleur
+nichons
+**tagueule**
+ta gueule
+
+# German
+scheisse
+scheiss
+*arschloch*
+arsch
+fotze
+wichser
+wixxer
+*hurensohn*
+hure
+*missgeburt*
+ficken
+fickt
+ficker
+schlampe
+titten
+muschi
+
+# Italian
+cazzo
+cazzi
+*vaffanculo*
+*fanculo*
+vaffa
+stronzo
+stronza
+stronzi
+puttana
+puttane
+**porcodio**
+**porcamadonna**
+coglione
+coglioni
+minchia
+
+# Dutch
+kanker
+kankerlijer
+kankerhoer
+kankerjood
+kankermongool
+kankerzooi
+kankerlul
+kut
+kutwijf
+klootzak
+*godverdomme*
+tering
+teringlijer
+tyfus
+hoer
+mongool
+
+# Polish
+kurwa
+kurwy
+chuj
+chuja
+*pierdol*
+*jebac*
+jebany
+*spierdalaj*
+skurwysyn
+*skurwiel*
+
+# Czech, Slovak, Hungarian
+kokot
+prdel
+geci
+fasz
+picsa
+
+# Serbian, Croatian, Bosnian
+jebem
+jebote
+kurac
+picka
+
+# Romanian
+muie
+futu
+
+# Russian and Ukrainian, Latin letters and Cyrillic
+blyat
+blyad
+**cykablyat**
+cyka
+pizda
+pizdec
+pizdets
+khuy
+**nahuy**
+mudak
+govno
+zalupa
+sosi
+блять
+блядь
+сука
+пизда
+пиздец
+хуй
+ебать
+ебал
+мудак
+говно
+залупа
+соси
+
+# Greek
+malaka
+μαλάκα
+poutana
+
+# Turkish
+amk
+orospu
+**orospucocugu**
+siktir
+sikerim
+yarak
+yarrak
+amcık
+götveren
+
+# Nordic
+fitta
+knulla
+pikk
+kuksuger
+vittu
+huora
+kyrpä
+
+# Arabic, romanised
+sharmouta
+*sharmuta*
+**kosomak**
+zebi
+zeby
+khara
+
+# Persian, romanised
+koskesh
+jende
+
+# Hebrew, romanised
+ben zona
+
+# Hindi and Urdu, romanised
+**madarchod**
+**maderchod**
+**behenchod**
+**bhenchod**
+**benchod**
+*chutiya*
+chutiye
+**bhosdike**
+bhosdi
+gaandu
+gandu
+gaand
+lavde
+harami
+kutiya
+bkl
+mkc
+
+# Tagalog
+putangina
+**putanginamo**
+tangina
+ulol
+tarantado
+pakyu
+kantot
+pekpek
+
+# Indonesian and Malay
+kontol
+memek
+ngentot
+bangsat
+jancok
+pukimak
+
+# Chinese
+caonima
+cao ni ma
+re:操你妈|傻逼|鸡巴|肏|屄|你妈的
+
+# Japanese
+chinko
+chinpo
+re:ちんこ|ちんぽ|まんこ
+
+# Korean
+shibal
+sibal
+ssibal
+byeongsin
+gaesaekki
+re:씨발|시발|병신|개새끼|좆
+
+# Fick, Lund, Randi, Pic and Bite are everyday names and words, so they don't count in either mode.
+
+#@ strict
+# Verga, Gago and Shabi are surnames too, and Manko (a shortfall), Troia (Troy), Fisse (fixed) and FDP (a German party) everyday words elsewhere, so they only count here.
+verga
+shabi
+sha bi
+jiba
+gago
+dcm
+vcl
+chut
+porra
+pinche
+zorra
+couilles
+culo
+polla
+schwanz
+suka
+kutta
+javla
+fdp
+troia
+fisse
+manko
+re:妈的

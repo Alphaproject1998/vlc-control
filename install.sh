@@ -253,6 +253,7 @@ SRC_BACKEND="${REPO_DIR}/backend"
 SRC_STATIC="${REPO_DIR}/static"
 SRC_SCRIPTS="${REPO_DIR}/scripts"
 SRC_CONFIG="${REPO_DIR}/config"
+SRC_FILTERS="${REPO_DIR}/filters"
 
 SRC_VLC_BRIDGE="${SRC_BACKEND}/vlc-bridge.py"
 SRC_CLI="${SRC_SCRIPTS}/vlc-control"
@@ -266,6 +267,7 @@ INSTALL_STATE="${PREFIX}/install-state.json"
 [[ -d "$SRC_BACKEND" ]] || die "Missing directory: ${SRC_BACKEND}"
 [[ -d "$SRC_STATIC"  ]] || die "Missing directory: ${SRC_STATIC}"
 [[ -d "$SRC_SCRIPTS" ]] || die "Missing directory: ${SRC_SCRIPTS}"
+[[ -d "$SRC_FILTERS" ]] || die "Missing directory: ${SRC_FILTERS}"
 [[ -d "$SRC_CONFIG"  ]] || die "Missing directory: ${SRC_CONFIG}"
 
 [[ -f "$SRC_VLC_BRIDGE" ]]     || die "Missing: ${SRC_VLC_BRIDGE}"
@@ -326,9 +328,11 @@ SCHEMA = {
     ("file_browse", "enabled"): ("bool",),
     ("file_browse", "auto"): ("bool",),
     ("file_browse", "auto_recursive"): ("bool",),
+    ("file_browse", "auto_blacklist"): ("enum", ["hide", "allow", "ignore"]),
     ("file_browse", "log_root_relative"): ("bool",),
     ("file_browse", "dirs"): ("dir_list",),
-    ("status", "show"): ("enum_list", ["version", "installed", "updated", "stale", "paths", "seats", "runtime", "token", "steps", "ready", "logkey"]),
+    ("logging", "item_preview"): ("int_min", 0),
+    ("status", "show"): ("enum_list", ["version", "installed", "updated", "stale", "paths", "seats", "runtime", "names", "token", "steps", "ready", "logkey"]),
     ("config", "seek_jump_by"): ("int_min", 0),
     ("config", "clock_show_remaining"): ("bool",),
     ("config", "resume_min_percent"): ("int_range", 0, 100),
@@ -336,6 +340,18 @@ SCHEMA = {
     ("config", "resume_max_percent"): ("int_range", 0, 100),
     ("config", "resume_tail_seconds"): ("int_min", 0),
     ("config", "file_browser_as_grid"): ("bool",),
+    ("layout", "playback_modes_position"): ("enum", ["auto", "label", "chips", "playlist", "none"]),
+    ("names", "filter"): ("enum_or_bool", ["off", "standard", "strict"]),
+    ("names", "protected_names"): ("enum_or_bool", ["word", "name", "off"]),
+    ("names", "symbols"): ("enum", ["auto", "any", "limited", "none"]),
+    ("names", "allowed_symbols"): ("str",),
+    ("names", "emoji"): ("bool",),
+    ("names", "mixed_alphabets"): ("enum", ["auto", "allow", "refuse"]),
+    ("names", "show_matched_list"): ("bool",),
+    ("names", "badword_lists"): ("str_list",),
+    ("names", "banned"): ("str_list",),
+    ("names", "badwords"): ("str_list",),
+    ("names", "allow"): ("str_list",),
 }
 
 def check(section, key, kind, v):
@@ -350,6 +366,11 @@ def check(section, key, kind, v):
     elif kind == "enum":
         allowed = SCHEMA[(section, key)][1]
         if v not in allowed: warn(section, key, f"expected one of {allowed}, got {v!r}")
+    elif kind == "enum_or_bool":
+        allowed = SCHEMA[(section, key)][1]
+        if not is_bool(v) and v not in allowed: warn(section, key, f"expected one of {allowed} or true/false, got {v!r}")
+    elif kind == "str":
+        if not isinstance(v, str): warn(section, key, f"expected a string, got {v!r}")
     elif kind == "nonempty_str":
         if not isinstance(v, str) or not v.strip(): warn(section, key, "this is blank - the app will not work correctly without it")
     elif kind == "writable_dir":
@@ -371,6 +392,9 @@ def check(section, key, kind, v):
         for entry in v:
             if entry not in allowed:
                 warn(section, key, f"unknown item {entry!r} - expected one of {allowed}")
+    elif kind == "str_list":
+        if not isinstance(v, list) or not all(isinstance(entry, str) for entry in v):
+            warn(section, key, f"expected a list of strings, got {v!r}")
     elif kind == "dir_list":
         if not isinstance(v, list):
             warn(section, key, f"expected a list of paths, got {v!r}")
@@ -384,10 +408,14 @@ for section, vals in cfg.items():
     if not isinstance(vals, dict):
         continue
     for key, v in vals.items():
-        if section in BOOL_SECTIONS:
-            check(section, key, "bool", v)
-        elif (section, key) in SCHEMA:
+        # if section in BOOL_SECTIONS:
+        #     check(section, key, "bool", v)
+        # elif (section, key) in SCHEMA:
+        #     check(section, key, SCHEMA[(section, key)][0], v)
+        if (section, key) in SCHEMA:
             check(section, key, SCHEMA[(section, key)][0], v)
+        elif section in BOOL_SECTIONS:
+            check(section, key, "bool", v)
 
 if cfg.get("config", {}).get("resume_min_percent", 0) >= cfg.get("config", {}).get("resume_max_percent", 100):
     warnings.append("config: resume_min_percent should be lower than resume_max_percent")
@@ -626,6 +654,10 @@ rm -rf "${PREFIX}/static"
 mkdir -p "${PREFIX}/static"
 cp -a "${REPO_DIR}/static/." "${PREFIX}/static/"
 
+rm -rf "${PREFIX}/filters"
+mkdir -p "${PREFIX}/filters"
+cp -a "${SRC_FILTERS}/." "${PREFIX}/filters/"
+
 write_install_state() {
   local commit="" dirty="false" commit_date=""
 
@@ -648,7 +680,7 @@ def iso(ts):
 
 def newest_source_mtime():
     newest = 0.0
-    for name in ("backend", "static", "scripts", "config"):
+    for name in ("backend", "static", "scripts", "config", "filters"):
         directory = repo / name
         if not directory.is_dir():
             continue
@@ -1031,12 +1063,22 @@ PY
 }
 
 vlc_try_configure_http() {
-  local cfg="$1"
-  vlc_write_cfg_kv "$cfg" "extraintf" "http"
+  local cfg="$1" extraintf
+  # Keep any other interfaces already listed (Lua extensions add their own), only make sure http is one of them.
+  extraintf="$(grep -E '^[[:space:]]*extraintf=' "$cfg" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+  if ! tr ':' '\n' <<<"$extraintf" | grep -qx 'http'; then
+    extraintf="${extraintf:+${extraintf}:}http"
+  fi
+  vlc_write_cfg_kv "$cfg" "extraintf" "$extraintf"
   vlc_write_cfg_kv "$cfg" "http-host" "127.0.0.1"
-  vlc_write_cfg_kv "$cfg" "http-port" "8080"
+  # vlc_write_cfg_kv "$cfg" "http-port" "8080"
+  vlc_write_cfg_kv "$cfg" "http-port" "$VLC_PORT_VALUE"
   vlc_write_cfg_kv "$cfg" "http-password" "$VLC_PASS_VALUE"
 }
+
+# A VLC the host opens themselves has to listen where the bridge looks for it, which is vlc_port, not VLC's own default.
+VLC_PORT_VALUE="$(read_toml_kv "${DST_TOML}" "system" "vlc_port")"
+VLC_PORT_VALUE="${VLC_PORT_VALUE:-8080}"
 
 VLC_CFG_TARGETS=()
 for cfg in "${VLC_CFG_CANDIDATES[@]}"; do
@@ -1057,9 +1099,11 @@ vlc_http_already_configured() {
   local cfg="$1"
   [[ -f "$cfg" ]] || return 1
   grep -qE '^[[:space:]]*extraintf=.*\bhttp\b' "$cfg" || return 1
-  local pass
+  local pass port
   pass="$(read_vlc_pass_from_cfg "$cfg")" || return 1
-  [[ "$pass" == "$VLC_PASS_VALUE" ]]
+  [[ "$pass" == "$VLC_PASS_VALUE" ]] || return 1
+  port="$(grep -E '^[[:space:]]*http-port=' "$cfg" | tail -n 1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+  [[ "${port:-8080}" == "$VLC_PORT_VALUE" ]]
 }
 
 VLC_CFG_PENDING=()
@@ -1124,7 +1168,7 @@ cat > "${DESKTOP_FILE}" <<EOF
 Type=Application
 Name=VLC Control
 Comment=VLC bridge + share link
-Exec=/usr/bin/env bash -lc "${BIN_DIR}/vlc-control"
+Exec=/usr/bin/env bash -lc "${BIN_DIR}/vlc-control || { echo; read -rp 'Press Enter to close this window.'; }"
 Icon=org.videolan.VLC
 Terminal=true
 Categories=AudioVideo;Player;
