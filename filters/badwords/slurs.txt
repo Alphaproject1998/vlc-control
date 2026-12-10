@@ -1,0 +1,410 @@
+# Slurs: racial and ethnic, homophobic and transphobic, ableist, then the same in other languages.
+#
+# One entry per line, and the stars decide how it matches:
+#   word      the whole word, plurals included ("cock" catches "Big Cock", "BigCock" and "cocks" but not "Hancock")
+#   word*     a word starting with it
+#   *word     a word ending with it
+#   *word*    anywhere inside a word ("micropenis")
+#   **word**  anywhere at all, even across spaces ("kill your self"), so only for ones two clean words never spell
+#   !word     a clean word, and it takes the same stars: a match that sits inside it doesn't count, so "!cocktail*" lets "Cocktail" and "Cocktailbar" past cock*, while "Cocktailcunt" is still caught by cunt
+#   8=D       anything with a symbol, emoji, number or _ in it is matched as written, anywhere in the name ("🖕", "(.)(.)")
+#             A - or ' isn't a symbol here, it splits words like a space ("jerk-off" is two words), and a clean word can't have a symbol in it.
+#   re:...    a regular expression, written in lower case, searched in the name with accents and lookalike letters taken off, for shapes that can be any length ("8=+D")
+# Two or more words ("white power", "!cock a doodle doo") match when they sit side by side in the name.
+# Case, accents, lookalike letters and the usual swaps (0 for o, 3 for e, $ for s and so on) never get around a word entry.
+# Neither do words spelled out a letter at a time ("p.e.n.i.s"), stretched out ("fuuuck"), starred out ("c*nt") or ending in z ("boobz").
+# In symbol entries and re: patterns every kind of bracket reads as ( ), and dots, bullets and rings as a full stop, so "(.)(.)" covers "( • )( • )" too.
+#
+# Entries count in both modes until a "#@ standard" or "#@ strict" line, which limits what follows to filter = "standard" or "strict" in config.toml.
+# "#@ both" goes back to counting in both.
+#
+# Don't edit this copy, it's replaced on every reinstall.
+# A file with the same name in ~/.config/vlc-control/filters/badwords/ adds to it, or replaces it if that file starts with a "#@ replace" line.
+# Which lists are switched on is badword_lists in config.toml.
+
+# Black people
+**nigger**
+**nigga**
+*nigg*
+*neighg*
+*naygg*
+*nigur*
+**kneegrow**
+**nygger**
+*niglet*
+*nignog*
+nig
+nigar
+nigra
+nigre
+niga
+nigah
+niguh
+negga
+neggar
+niccer
+nickker
+nikker
+nibba
+**niqqa**
+**niqqer**
+neeger
+**kneegrow**
+negro
+negroes
+negroid
+darkie
+darky
+sambo
+coon
+coonie
+coonass
+**spearchucker**
+**junglebunny**
+jungle bunny
+**porchmonkey**
+porch monkey
+**mooncricket**
+moon cricket
+tar baby
+**jigaboo**
+*jiggaboo*
+*jiggerboo*
+jiggyboo
+jigro
+*golliwog*
+**pickaninn**
+picaninny
+groid
+sheboon
+dindu
+dindu nuffin
+we wuz
+**wewuzkang**
+**wewuzking**
+cotton picker
+**cottonpicker**
+wigger
+
+# Asian people
+chink
+chinky
+*chingchong*
+ching chong
+*chingchang*
+ching chang
+gook
+**zipperhead**
+**slanteye**
+slant eye
+slanty
+jap
+chinaman
+**kungflu**
+kung flu
+china virus
+**chinavirus**
+chinese virus
+**chinesevirus**
+
+# South Asian, Middle Eastern and Muslim people
+paki
+pakki
+dothead
+**dothead**
+**currymuncher**
+curry muncher
+pajeet
+poojeet
+**streetshitter**
+street shitter
+**designatedshitting**
+**sandnigger**
+**towelhead**
+raghead
+rag head
+**cameljockey**
+camel jockey
+muzzie
+*muzrat*
+kafir
+kaffir
+abeed
+
+# Latino people
+spic
+spick
+spik
+**wetback**
+beaner
+**borderhopper**
+border hopper
+**borderbunny**
+**anchorbaby**
+anchor baby
+**tacobender**
+taco bender
+
+# Native peoples
+redskin
+red skin
+injun
+ingin
+squaw
+**wagonburner**
+wagon burner
+indian giver
+half breed
+halfbreed
+half caste
+**halfcaste**
+boong
+
+# Jewish people
+kike
+kyke
+yid
+hymie
+jewboy
+jewbag
+**jewrat**
+**christkiller**
+christ killer
+**ovendodger**
+oven dodger
+
+# Everyone else
+gyppo
+gypo
+pikey
+taig
+kraut
+polack
+bohunk
+wop
+dago
+greaseball
+honky
+honkey
+honkie
+peckerwood
+white trash
+**whitetrash**
+trailer trash
+**trailertrash**
+wog
+coolie
+
+# Gay, lesbian and trans people
+fag
+fagg*
+**faggot**
+**faggit**
+faget
+phag
+phaggot
+phagot
+fgt
+fggt
+faggy
+dyke
+bulldyke
+bull dyke
+homo
+poof
+poofter*
+poofta
+bufty
+bufter
+**battyboy**
+batty boy
+**battyboi**
+batty boi
+**battyman**
+batty man
+**chichiman**
+bumboy
+bum boy
+bum chum
+**bumchum**
+bum bandit
+**bumbandit**
+**bumdriller**
+**bumpirate**
+**shirtlifter**
+shirt lifter
+**fudgepack**
+fudge packer
+packing fudge
+**pillowbiter**
+pillow biter
+**buttpirate**
+butt pirate
+nancy boy
+**carpetmuncher**
+carpet muncher
+**rugmuncher**
+rug muncher
+lesbo
+lezbo
+lezzer
+lezza
+lezzie
+lezzy
+sodomite*
+tranny
+trannie
+**shemale**
+she male
+shmale
+ladyboy
+lady boy
+ladyboi
+ladiboy
+heshe
+
+# Disabled people
+retard
+retarded
+fucktard*
+cumtard*
+spaz
+spazz
+spazzy
+spazzer
+spazzing
+spastic*
+spacker
+spakka
+spack
+mongoloid*
+**windowlicker**
+window licker
+sperg
+sperging
+**shortbus**
+short bus
+
+# Other languages
+maricon
+maricona
+sudaca
+mayate
+negrata
+*schwuchtel*
+neger
+kanake
+kanaken
+spasti
+frocio
+froci
+ricchione
+viado
+viadao
+bicha
+sapatao
+negre
+bougnoule
+bicot
+youpin
+tarlouze
+gouine
+flikker
+czarnuch
+ciota
+pidor
+pidoras
+pidaras
+пидор
+пидорас
+жид
+чурка
+хохол
+khokhol
+кацап
+нигер
+bhangi
+katua
+katwa
+ibne
+khawal
+
+# Clean words the roots above would otherwise catch
+!snigger*
+!sniggl*
+!niggle*
+!niggling*
+!niggard*
+!knigge*
+!*mustard
+!*custard
+!*leotard
+!*dotard
+!*petard
+!*bustard
+!*costard
+!*dastard
+!faggio*
+!faggian*
+!faggeto*
+!faggina*
+!konigg*
+!honigg*
+!wenigg*
+!einigg*
+!enigg*
+!*pfennigg*
+!rummenigg*
+!schuschnigg*
+!lesbos
+!homo sapiens
+!homo erectus
+!homo habilis
+!maine coon
+!coon hound
+
+# Slope, Spade, Nip, Pansy, Guido and Polak are everyday words and names, so they don't count in either mode.
+
+#@ strict
+# Troon is a town in Ayrshire, Downie a Scottish surname and Abo, Heeb and Pede surnames too, so those only count here.
+# Fagot is a bassoon in half of Europe, Chamar means to call in Portuguese, and tard is late in French, so they only count here too.
+troon
+downie
+abo
+abbo
+heeb
+pede
+*tard
+tard
+fagot
+chamar
+sperg*
+spook
+uncle tom
+eskimo
+gypsy
+gypsies
+gyp
+gypped
+mong
+mongo
+cripple
+midget
+queer
+sissy
+nance
+schizo
+autist
+autismo
+greaser
+gringo
+whitey
+redneck
+hillbilly
+limey
+pommy
+fenian
+shylock
+attack helicopter
+zigeuner
+terrone

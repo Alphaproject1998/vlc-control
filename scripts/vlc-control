@@ -52,6 +52,9 @@ with open(sys.argv[1], "rb") as f:
     c = tomllib.load(f)
 
 s = c.get("system", {})
+names_filter = c.get("names", {}).get("filter", "standard")
+if isinstance(names_filter, bool):
+    names_filter = "standard" if names_filter else "off"
 fields = [
     ("PORT", str(s.get("port", 5000))),
     ("MAX_CLIENTS", str(s.get("max_clients", 2))),
@@ -65,6 +68,7 @@ fields = [
     ("CLOUDFLARE", str(s.get("cloudflare", "auto"))),
     ("LOG_DIR", str(s.get("log_dir", "/tmp"))),
     ("STATUS_SHOW", ",".join(str(i) for i in c.get("status", {}).get("show", []))),
+    ("NAMES_FILTER", str(names_filter).strip().lower()),
 ]
 for k, v in fields:
     print(f"{k}={shlex.quote(v)}")
@@ -105,7 +109,7 @@ def pretty(value):
 
 def newest_source_mtime(root):
     newest = 0.0
-    for name in ("backend", "static", "scripts", "config"):
+    for name in ("backend", "static", "scripts", "config", "filters"):
         directory = root / name
         if not directory.is_dir():
             continue
@@ -316,6 +320,13 @@ print_status_banner() {
     fi
     echo "Runtime:    ${runtime_line}"
   fi
+  if _status_has names; then
+    case "${NAMES_FILTER}" in
+      off) echo "Names:      no word lists or banned names" ;;
+      strict) echo "Names:      strict filter" ;;
+      *) echo "Names:      standard filter" ;;
+    esac
+  fi
 }
 
 if [[ -n "$SEATS_IGNORED" ]]; then
@@ -362,15 +373,18 @@ vlc_cfg_label() {
 }
 
 check_vlc_configs() {
-  local cfg pass label
+  local cfg pass port label
   for cfg in "${VLC_CFG_CANDIDATES[@]}"; do
     [[ -f "$cfg" ]] || continue
     label="$(vlc_cfg_label "$cfg")"
     pass="$(grep -E '^[[:space:]]*http-password=' "$cfg" | tail -n 1 | cut -d= -f2- || true)"
+    port="$(grep -E '^[[:space:]]*http-port=' "$cfg" | tail -n 1 | cut -d= -f2- | tr -d '[:space:]' || true)"
     if ! grep -qE '^[[:space:]]*extraintf=.*\bhttp\b' "$cfg"; then
       warn "[!] The ${label} VLC config has no HTTP interface enabled: ${cfg}"
     elif [[ "$pass" != "$VLC_PASS" ]]; then
       warn "[!] The ${label} VLC config has a different HTTP password to ${CFG_TOML}: ${cfg}"
+    elif [[ "${port:-8080}" != "$VLC_PORT" ]]; then
+      warn "[!] The ${label} VLC config serves HTTP on port ${port:-8080}, but vlc_port is ${VLC_PORT} in ${CFG_TOML}: ${cfg}"
     else
       continue
     fi
@@ -405,14 +419,35 @@ vlc_http_auth_ok() {
   curl -fsS --max-time 1 -u ":${VLC_PASS}" "${VLC_URL}/requests/status.json" >/dev/null 2>&1
 }
 
+# VLC extensions and other tools add their own interfaces to vlcrc, and --extraintf on the command line replaces that list rather than adding to it.
+vlc_extraintf() {
+  local cfg list
+  if [[ "$resolved_vlc_mode" == "flatpak" ]]; then
+    cfg="${HOME}/.var/app/org.videolan.VLC/config/vlc/vlcrc"
+  else
+    cfg="${HOME}/.config/vlc/vlcrc"
+  fi
+  list="$(grep -E '^[[:space:]]*extraintf=' "$cfg" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+  if tr ':' '\n' <<<"$list" | grep -qx 'http'; then
+    echo "$list"
+  else
+    echo "${list:+${list}:}http"
+  fi
+}
+
 start_vlc_if_needed() {
   if vlc_port_open; then
     if vlc_http_auth_ok; then
       step "[*] Using the VLC already running at ${VLC_URL}."
-    else
+    elif [[ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 1 -u ":${VLC_PASS}" "${VLC_URL}/requests/status.json" 2>/dev/null || true)" == "401" ]]; then
       warn "[x] Something is already listening at ${VLC_URL}, but it rejected the password."
       warn "    Set vlc_pass in ${CFG_TOML} to match VLC's HTTP password, or start VLC with the password from there."
       warn "    Nothing was started, in case that is a VLC you are already using. Stopping."
+      exit 1
+    else
+      # only VLC's web interface answers a wrong password with a 401, anything else on the port is another program
+      warn "[x] Another program is already using port ${VLC_PORT}, and it isn't VLC's web interface."
+      warn "    Stop that program, or set vlc_port in ${CFG_TOML} to a free port and run install.sh again so VLC's own config matches."
       exit 1
     fi
     return 0
@@ -437,7 +472,7 @@ start_vlc_if_needed() {
   else
     vlc_cmd=(vlc)
   fi
-  vlc_cmd+=(--extraintf http --http-host "${VLC_HOST}" --http-port "${VLC_PORT}" --http-password "${VLC_PASS}")
+  vlc_cmd+=(--extraintf "$(vlc_extraintf)" --http-host "${VLC_HOST}" --http-port "${VLC_PORT}" --http-password "${VLC_PASS}")
 
   if [[ "${KILL_VLC_ON_EXIT}" == "yes" ]]; then
     "${vlc_cmd[@]}" >"${LOG_DIR}/vlc-http.log" 2>&1 &
@@ -497,6 +532,7 @@ start_bridge() {
 
   local origin="http://127.0.0.1:${PORT}"
   for _ in {1..80}; do
+    kill -0 "$BRIDGE_PID" 2>/dev/null || break
     if command -v curl >/dev/null 2>&1; then
       if curl -4 -fsS --max-time 1 "${origin}/api/clients?t=${TOKEN}&cid=probe" >/dev/null 2>&1; then
         break
@@ -508,7 +544,9 @@ start_bridge() {
   done
 
   deactivate || true
-  step "[*] Bridge started (PID ${BRIDGE_PID})."
+  if kill -0 "$BRIDGE_PID" 2>/dev/null; then
+    step "[*] Bridge started (PID ${BRIDGE_PID})."
+  fi
 }
 
 CF_LAUNCH_STATE=""
@@ -548,6 +586,19 @@ tunnel_failed() {
 }
 
 check_bridge_alive() {
+  # Another web server on the port would pass the checks below for it, so a bridge that has already quit is caught first.
+  if ! kill -0 "$BRIDGE_PID" 2>/dev/null; then
+    if grep -q "Address already in use" "${LOG_DIR}/vlc-bridge.log" 2>/dev/null; then
+      warn "[x] Another program is already using port ${PORT}, so the bridge couldn't start."
+      warn "    Stop that program, or set port under [system] in ${CFG_TOML} to a free one."
+    else
+      warn "[x] The bridge quit while it was starting up."
+      warn "    See ${LOG_DIR}/vlc-bridge.log"
+    fi
+    drop_tunnel
+    exit 1
+  fi
+
   command -v curl >/dev/null 2>&1 || return 0
 
   local origin="http://127.0.0.1:${PORT}"
@@ -616,11 +667,9 @@ start_cloudflared() {
     echo "$SHARE_URL"
     echo "===================================================="
 
-    if command -v wl-copy >/dev/null 2>&1; then
-      printf '%s' "$SHARE_URL" | wl-copy
+    if command -v wl-copy >/dev/null 2>&1 && printf '%s' "$SHARE_URL" | wl-copy 2>/dev/null; then
       step "(Copied to your clipboard)"
-    elif command -v xclip >/dev/null 2>&1; then
-      printf '%s' "$SHARE_URL" | xclip -selection clipboard
+    elif command -v xclip >/dev/null 2>&1 && printf '%s' "$SHARE_URL" | xclip -selection clipboard 2>/dev/null; then
       step "(Copied to your clipboard)"
     fi
   else
@@ -670,9 +719,14 @@ cleanup() {
     kill "$VLC_PID" 2>/dev/null || true
   fi
   stop_hostlog
-  exit 0
+  # exit 0
+  exit "${1:-0}"
 }
-trap cleanup INT TERM EXIT
+# A stop from the keyboard or a signal is a clean exit.
+# Anything else keeps the status it was already leaving with, so a failed start doesn't look like a normal stop to whatever launched this.
+# trap cleanup INT TERM EXIT
+trap 'cleanup 0' INT TERM
+trap 'cleanup $?' EXIT
 
 launch_cloudflared
 start_vlc_if_needed || true
@@ -706,7 +760,7 @@ while sleep 1; do
   if ! kill -0 "$BRIDGE_PID" 2>/dev/null; then
     warn "[x] The bridge stopped on its own, so nobody can connect any more."
     warn "    See ${LOG_DIR}/vlc-bridge.log"
-    break
+    exit 1
   fi
   if [[ -n "${CF_PID:-}" ]] && ! kill -0 "$CF_PID" 2>/dev/null; then
     CF_PID=""

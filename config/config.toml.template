@@ -58,6 +58,7 @@ http_access_log = false
 
 # How to identify a client in logs/console when they haven't set a nickname.
 # numeric - join order, C1/C2/... (default) | cid - full client id | short_cid - first 6 chars | ip - remote address
+# Guests see the C1/C2 numbers in place of an ip or a full cid, since one is private and the other would let anyone connect as that guest.
 client_id_style = "numeric"
 
 # Max length for guest nicknames
@@ -72,6 +73,81 @@ undo_history_size = 20
 # Otherwise one buffered client is chosen at random.
 # 0 disables buffering - commands execute immediately, first-come-first-served.
 action_debounce_ms = 250
+
+
+# ── Names ─────────────────────────────────────────────────────────────────────
+# What guests can call themselves. All of it is checked on the server: guests never see the lists, only the symbol and emoji rules, so the nickname box can say what's allowed.
+# Whatever is set here, every nickname is cleaned before anyone sees it: invisible and control characters, terminal escape codes and text-direction tricks are stripped, and accents stacked into a tower are cut down.
+# Nobody can pass as anyone else in the room either, lookalike letters included, and protected_names below decides how hard Host, VLC and System are guarded.
+
+[names]
+# How hard nicknames are checked against the word lists.
+#   "off"       no word lists or banned names. The cleanup, the impersonation checks and the symbol, emoji and alphabet settings below still apply.
+#   "standard"  refuses what nearly everyone would call offensive: slurs, hate, abuse, sexual terms and shapes, strong swearing and insults (other languages too), drugs
+#               Tries hard not to refuse real names, so a mild word gets through now and then.
+#   "strict"    the idea is for rooms with kids, or anyone who'd rather not see any of it.
+#               Adds mild swearing, innuendo, violence, drink, smoking, everyday drug words and crude slang, and by default allows only a few symbols (see symbols below).
+#               Expect it to refuse some innocent names too ("Cream Pie", "Blue Tit", "Cocky") and plenty of gamer tags ("Killer", "Assassin").
+# true and false work too, as "standard" and "off".
+filter = "standard"
+
+# Host, VLC and System are what the log calls things no guest did, so a guest named one of them would read like you, VLC or the bridge itself.
+#   "word"  refused as a word anywhere in a name ("The Host", "VLC Fan", "Solar System"), inside other words is fine (Ghost, Ecosystem)
+#   "name"  refused only as the whole name, so "Solar System", "Host Malone" and "System32" are fine and "System" isn't
+#   "off"   not guarded at all, a guest can be called Host
+# "word" and "name" both see through the usual tricks: lookalike letters, digits for letters, spacing, stretching and symbols ("Ηοѕt", "H0st", "H o s t", "Hoooost", "Host ✓").
+# This applies whatever filter is set to, and allow can't lift it.
+# true and false work too, as "word" and "off".
+protected_names = "name"
+
+# What a nickname can contain besides letters, numbers and spaces.
+#   "auto"     "any" on standard and off, "limited" on strict
+#   "any"      any symbol, and unless filter is "off" the word lists still catch the rude shapes
+#   "limited"  only the ones in allowed_symbols, never two in a row, so there's nothing to draw with
+#   "none"     no symbols at all
+# "limited" and "none" also turn fancy-text letters (𝓑𝓸𝓫, ⓑⓞⓑ, fullwidth) into plain ones.
+symbols = "auto"
+allowed_symbols = "-_.'’!?&"
+
+# Emoji in nicknames. The word lists still catch the rude ones, and strict catches more of them (🍆, 🍑, 💦).
+emoji = true
+
+# Refuse a word that mixes alphabets, like "Ivаn" with a Cyrillic а.
+# Lookalike letters are matched against the lists and the other names in the room either way, this refuses them outright.
+#   "auto" refuses on strict and allows otherwise, or set "allow" or "refuse"
+mixed_alphabets = "auto"
+
+# Tell a guest which list their nickname matched ("it matches the sexual list"). Left off, they're only told it isn't allowed.
+# The host's log and console name the list either way, never the refused name itself.
+show_matched_list = false
+
+# The lists themselves live in the install's filters/ folder: banned-names.txt for whole names, one file per word list in filters/badwords/ with the match rules at the top of each, and lookalikes.txt for the letters that pass for others.
+# Your own file with the same name in ~/.config/vlc-control/filters/ (or filters/badwords/) adds to the shipped one, or replaces it if it starts with a "#@ replace" line.
+
+# Which word lists are switched on, by file name without the .txt. The shipped ones:
+#   slurs: racial, homophobic, transphobic and ableist slurs, a few languages
+#   hate: nazi and white power terms, Holocaust jokes and denial, calls to kill a whole group, terror groups
+#   abuse: telling someone to kill themselves, rape, child abuse, incest and bestiality, mass violence
+#   sexual: body parts, sex acts, porn, kink, and the shapes and emoji for them
+#   profanity: strong swearing
+#   insults: crude insults aimed at a person
+#   international: swearing in other languages
+#   drugs: hard drugs and drug slang, plus weed, vapes and cigarettes on strict
+#   suggestive: flirty and nudity words (strict only)
+#   violence: kill, murder, guns (strict only)
+#   alcohol: beer, vodka, drunk (strict only)
+#   mild: crap, bloody, idiot (mostly strict only)
+# "all" is every list there is, your own included, and a name with a minus in front leaves that one out: ["all", "-drugs"] is everything but drugs.
+# A file of your own in ~/.config/vlc-control/filters/badwords/ under a new name is a new list, picked up by "all" or switched on by name.
+badword_lists = ["all"]
+
+# These two add to whatever the files say, in the same format, and always apply unless filter is "off":
+banned = []
+badwords = []
+
+# Names let through even when a list, the banned names or the symbol, emoji and alphabet rules would refuse them, e.g. allow = ["Dick"] for a friend called Dick.
+# Matched against the whole name, so a friend called Dick Smith needs "Dick Smith". Host, VLC and System can't be allowed, see protected_names for those.
+allow = []
 
 
 # ── Startup status ────────────────────────────────────────────────────────────
@@ -91,6 +167,7 @@ action_debounce_ms = 250
 #   paths     - install directory and the source it was installed from
 #   seats     - seat limit and grace period
 #   runtime   - python and cloudflared versions
+#   names     - how hard nicknames are checked, the filter setting under [names]
 #
 # The rest of the startup output:
 #   token     - the bare token line (the local URL already contains it)

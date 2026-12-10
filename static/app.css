@@ -725,6 +725,12 @@ button.playlist-indicator:hover {
     text-overflow: ellipsis;
     white-space: nowrap;
 }
+.client-roster-name-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    unicode-bidi: isolate;
+}
 .client-roster-you-badge {
     flex-shrink: 0;
     padding: 1px 7px;
@@ -771,10 +777,25 @@ button.playlist-indicator:hover {
     outline: none;
 }
 .client-nickname-row input:focus { border-color: var(--accent); }
+.client-nickname-row input.at-limit {
+	animation: nickname-limit-flash .5s ease-out;
+}
+@keyframes nickname-limit-flash {
+	from, 30% {
+		color: var(--danger);
+		border-color: var(--danger);
+		box-shadow: 0 0 0 1px var(--danger);
+	}
+}
 .client-nickname-error {
     margin: 8px 0 0;
     color: var(--danger);
     font-size: 13px;
+}
+.client-nickname-rules {
+    margin: 6px 0 0;
+    color: var(--muted);
+    font-size: 12px;
 }
 
 .file-browser-toolbar {

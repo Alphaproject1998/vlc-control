@@ -205,7 +205,8 @@ function applyUiConfigToDom(){
     if (wsChip) wsChip.style.display = (layout.showWsStatus === false) ? "none" : "";
 
     const nicknameMaxLength = Number(window.uiConfig.config?.nicknameMaxLength) || 24;
-    if (clientNicknameInput) clientNicknameInput.maxLength = nicknameMaxLength;
+    nicknameMaxChars = nicknameMaxLength;
+    if (clientNicknameInput) clientNicknameInput.maxLength = nicknameMaxLength * 8;
     const nicknameLabelHint = document.querySelector(".client-nickname-label small");
     if (nicknameLabelHint) nicknameLabelHint.textContent = `${nicknameMaxLength} characters`;
 
@@ -501,7 +502,7 @@ function randomId(){
     return (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2) + Date.now());
 }
 let cid = localStorage.getItem(CID_KEY);
-if (!cid){
+if (!cid || !/^[A-Za-z0-9_-]{1,64}$/.test(cid)){
     cid = randomId();
     localStorage.setItem(CID_KEY, cid);
 }
@@ -1721,8 +1722,12 @@ const btnClientsClose = document.getElementById("btnClientsClose");
 const clientNicknameInput = document.getElementById("clientNicknameInput");
 const btnClientNicknameSave = document.getElementById("btnClientNicknameSave");
 const clientNicknameError = document.getElementById("clientNicknameError");
+const clientNicknameRules = document.getElementById("clientNicknameRules");
+let nicknameRules = { symbols: "any", allowed: "", emoji: true };
+let nicknameMaxChars = 24;
 let clientRoster = [];
 const clientRosterMap = new Map();
+let clientRosterRun = null;
 let clientsModalIsFirstConnect = false;
 let clientsModalPendingSave = false;
 
@@ -1731,12 +1736,12 @@ let clientRosterTicker = null;
 function mergeClientRoster(newList){
     const seen = new Set();
     for (const entry of newList){
-        seen.add(entry.cid);
-        clientRosterMap.set(entry.cid, { ...entry, disconnected: false });
+        seen.add(entry.key);
+        clientRosterMap.set(entry.key, { ...entry, disconnected: false });
     }
-    for (const [existingCid, existingEntry] of clientRosterMap){
-        if (!seen.has(existingCid) && !existingEntry.disconnected){
-            clientRosterMap.set(existingCid, {
+    for (const [existingKey, existingEntry] of clientRosterMap){
+        if (!seen.has(existingKey) && !existingEntry.disconnected){
+            clientRosterMap.set(existingKey, {
                 ...existingEntry,
                 reserved: false,
                 disconnected: true,
@@ -1802,8 +1807,8 @@ const clientRosterRowEls = new Map();
 function buildClientRosterRow(entry){
     const li = document.createElement("li");
     li.className = "client-roster-item";
-    li.dataset.cid = entry.cid;
-    if (entry.cid === cid) li.classList.add("is-you");
+    li.dataset.key = entry.key;
+    if (entry.you) li.classList.add("is-you");
 
     const dot = document.createElement("span");
     dot.className = "client-roster-status-dot";
@@ -1815,8 +1820,9 @@ function buildClientRosterRow(entry){
     const nameRow = document.createElement("div");
     nameRow.className = "client-roster-name";
     const nameText = document.createElement("span");
+    nameText.className = "client-roster-name-text";
     nameRow.appendChild(nameText);
-    if (entry.cid === cid){
+    if (entry.you){
         const youBadge = document.createElement("span");
         youBadge.className = "client-roster-you-badge";
         youBadge.textContent = "you";
@@ -1838,14 +1844,14 @@ function updateClientRosterRow(li, entry, nowSec){
     const dot = li.querySelector(".client-roster-status-dot");
     setClass(dot, "is-reserved", isReserved);
 
-    const nameText = li.querySelector(".client-roster-name span");
+    const nameText = li.querySelector(".client-roster-name-text");
     setText(nameText, entry.identity);
 
     const meta = li.querySelector(".client-roster-meta");
     setText(meta, rosterMetaText(entry, nowSec));
     const title = rosterTitleText(entry);
     if (meta.title !== title) meta.title = title;
-    clientRosterRowEls.set(entry.cid, meta);
+    clientRosterRowEls.set(entry.key, meta);
 }
 
 function renderClientRoster(){
@@ -1853,20 +1859,20 @@ function renderClientRoster(){
 
     const existing = new Map();
     for (const li of Array.from(clientRosterEl.children)){
-        if (li.dataset && li.dataset.cid) existing.set(li.dataset.cid, li);
+        if (li.dataset && li.dataset.key) existing.set(li.dataset.key, li);
     }
 
     const seen = new Set();
     let cursor = clientRosterEl.firstChild;
 
     for (const entry of clientRoster){
-        seen.add(entry.cid);
-        let li = existing.get(entry.cid);
+        seen.add(entry.key);
+        let li = existing.get(entry.key);
         if (!li){
             li = buildClientRosterRow(entry);
             if (cursor) clientRosterEl.insertBefore(li, cursor);
             else clientRosterEl.appendChild(li);
-            existing.set(entry.cid, li);
+            existing.set(entry.key, li);
         } else if (cursor !== li){
             clientRosterEl.insertBefore(li, cursor);
         }
@@ -1874,15 +1880,15 @@ function renderClientRoster(){
         cursor = li.nextSibling;
     }
 
-    for (const [rowCid, li] of existing){
-        if (!seen.has(rowCid)){
+    for (const [rowKey, li] of existing){
+        if (!seen.has(rowKey)){
             li.remove();
-            clientRosterRowEls.delete(rowCid);
+            clientRosterRowEls.delete(rowKey);
         }
     }
 
     if (document.activeElement !== clientNicknameInput){
-        const mine = clientRoster.find(entry => entry.cid === cid);
+        const mine = clientRoster.find(entry => entry.you && !entry.disconnected);
         clientNicknameInput.value = (mine && mine.nickname) || "";
     }
 }
@@ -1890,7 +1896,7 @@ function renderClientRoster(){
 function tickClientRosterTimes(){
     const nowSec = serverNowSec();
     for (const entry of clientRoster){
-        const meta = clientRosterRowEls.get(entry.cid);
+        const meta = clientRosterRowEls.get(entry.key);
         if (meta) meta.textContent = rosterMetaText(entry, nowSec);
     }
 }
@@ -1909,14 +1915,65 @@ function stopClientRosterTicker(){
     clientRosterTicker = null;
 }
 
-function openClientsModal(showHint, nicknameTaken){
+function isolateName(name){
+    return `\u2068${name}\u2069`;
+}
+
+function spacedSymbols(symbols){
+    return Array.from(symbols).join(" ");
+}
+
+function nicknameRefusalText(refusal){
+    switch (refusal.reason){
+        case "taken": return "That nickname is already taken";
+        case "reserved":
+            if (refusal.actor === "name") return "Host, VLC and System can't be used as a nickname";
+            return refusal.actor ? "Host, VLC and System can't be part of a nickname" : "That name is reserved";
+        case "list": return refusal.list ? `That nickname isn't allowed, it matches the ${refusal.list} list` : "That nickname isn't allowed";
+        case "symbols":
+            if (nicknameRules.symbols !== "any") return "The symbols in that nickname don't fit the rules above";
+            return refusal.allowed
+                ? `Only letters, numbers, spaces and ${spacedSymbols(refusal.allowed)} work here, one at a time`
+                : "Only letters, numbers and spaces work here";
+        case "emoji":
+            if (nicknameRules.emoji === false) return "That nickname has emoji in it";
+            return "Emoji can't be used in nicknames here";
+        case "alphabets": return "Keep each word to one alphabet";
+    }
+    return {
+        "nickname taken": "That nickname is already taken",
+        "nickname not allowed": "That nickname isn't allowed",
+    }[refusal.message] || "Something went wrong";
+}
+
+function renderNicknameRules(){
+    if (!clientNicknameRules) return;
+    const parts = [];
+    if (nicknameRules.symbols === "limited" && nicknameRules.allowed){
+        parts.push(`Letters, numbers, spaces and ${spacedSymbols(nicknameRules.allowed)}, one symbol at a time.`);
+    } else if (nicknameRules.symbols !== "any"){
+        parts.push("Letters, numbers and spaces only.");
+    }
+    if (nicknameRules.emoji === false) parts.push("No emoji.");
+    setText(clientNicknameRules, parts.join(" "));
+    clientNicknameRules.hidden = parts.length === 0;
+}
+
+function openClientsModal(showHint, lastNicknameRefusal){
     clientNicknameError.hidden = true;
     clientsModalIsFirstConnect = showHint;
     clientsModalPendingSave = false;
     clientsModalHint.hidden = !showHint;
-    clientsModalHint.textContent = nicknameTaken
-        ? "Someone else has the nickname you last used - pick a new one."
+    const lastNicknameBanned = !!lastNicknameRefusal?.reason && lastNicknameRefusal.reason !== "taken";
+    clientsModalHint.textContent = lastNicknameBanned
+        ? "Your last nickname isn't allowed here, pick another."
+        : lastNicknameRefusal
+        ? "Your last nickname can't be used right now, pick another."
         : "Set a nickname so others can see who's who (optional).";
+    if (lastNicknameBanned){
+        clientNicknameError.textContent = nicknameRefusalText(lastNicknameRefusal);
+        clientNicknameError.hidden = false;
+    }
     renderClientRoster();
     clientsModal.hidden = false;
     if (!showHint) pushBackLayer("clients", closeClientsModal);
@@ -1937,9 +1994,44 @@ function isClientsOpen(){ return clientsModal && !clientsModal.hidden; }
 let nicknameSavePending = false;
 let nicknameSaveValue = "";
 
+// the same count the bridge makes: accents, skin tones and the hidden parts of a flag or a family emoji don't add to it
+function nicknameVisibleLength(text){
+    let length = 0;
+    for (const ch of text.replace(/\s+/g, " ")){
+        if (!/[\p{M}\p{Cf}\u{1F3FB}-\u{1F3FF}]/u.test(ch)) length++;
+    }
+    return length;
+}
+
+function flashNicknameLimit(){
+	clientNicknameInput.classList.remove("at-limit");
+	void clientNicknameInput.offsetWidth;
+	clientNicknameInput.classList.add("at-limit");
+}
+
+function limitNicknameLength(){
+	const value = clientNicknameInput.value;
+	if (nicknameVisibleLength(value) <= nicknameMaxChars) return;
+	const caret = clientNicknameInput.selectionStart;
+	const before = Array.from(value.slice(0, caret));
+	const after = value.slice(caret);
+	while (before.length && nicknameVisibleLength(before.join("") + after) > nicknameMaxChars){
+		before.pop();
+	}
+	const kept = before.join("").replace(/\u200d+$/, "");
+	clientNicknameInput.value = kept + after;
+	clientNicknameInput.setSelectionRange(kept.length, kept.length);
+	flashNicknameLimit();
+}
+
 function saveClientNickname(){
     const nickname = clientNicknameInput.value.trim();
     clientNicknameError.hidden = true;
+    if (nicknameVisibleLength(nickname) > nicknameMaxChars){
+        clientNicknameError.textContent = `Keep it to ${nicknameMaxChars} characters`;
+        clientNicknameError.hidden = false;
+        return;
+    }
     if (!wsSend("set_nickname", { nickname })){
         clientNicknameError.textContent = "Not connected to the host";
         clientNicknameError.hidden = false;
@@ -1956,6 +2048,15 @@ btnClientNicknameSave.addEventListener("click", saveClientNickname);
 clientNicknameInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter"){ e.preventDefault(); saveClientNickname(); }
 });
+clientNicknameInput.addEventListener("input", (e) => {
+	if (e.isComposing){
+		if (nicknameVisibleLength(clientNicknameInput.value) > nicknameMaxChars) flashNicknameLimit();
+		return;
+	}
+	limitNicknameLength();
+});
+clientNicknameInput.addEventListener("compositionend", limitNicknameLength);
+clientNicknameInput.addEventListener("animationend", () => clientNicknameInput.classList.remove("at-limit"));
 clientsModal.addEventListener("click", (e) => {
     if (isBackdropClick(clientsModal, e)) closeClientsModal();
 });
@@ -2026,7 +2127,7 @@ function undoRecordListText(record){
 }
 
 function undoRecordTitle(record){
-    return `${undoRecordSummary(record)}, by ${record.who} at ${formatClock(record.at)}:\n${undoRecordListText(record)}`;
+    return `${undoRecordSummary(record)}, by ${isolateName(record.who)} at ${formatClock(record.at)}:\n${undoRecordListText(record)}`;
 }
 
 function undoRestorableKeys(record, inPlaylist = new Set(playlistItems.map(it => it.uri))){
@@ -2056,7 +2157,7 @@ function renderUndoButton(){
     const newest = undoRecords[undoRecords.length - 1];
     const count = undoRecords.length;
     let title = "";
-    if (show && newest) title = `${count} removal${count !== 1 ? "s" : ""} can be put back. Latest: ${undoRecordSummary(newest)}, by ${newest.who}`;
+    if (show && newest) title = `${count} removal${count !== 1 ? "s" : ""} can be put back. Latest: ${undoRecordSummary(newest)}, by ${isolateName(newest.who)}`;
     else if (show) title = "Nothing to undo yet";
     if (btnPlaylistUndo.style.display !== display) btnPlaylistUndo.style.display = display;
     if (btnPlaylistUndo.title !== title) btnPlaylistUndo.title = title;
@@ -2238,7 +2339,7 @@ function syncUndoRecordEl(li, record, inPlaylist){
 
     const backCount = record.items.length - restorable.length;
     setUndoText(li.querySelector(".undo-record-summary"), undoRecordSummary(record));
-    setUndoText(li.querySelector(".undo-record-meta"), `${record.who} at ${formatClock(record.at)}${backCount ? `, ${backCount} already back` : ""}`);
+    setUndoText(li.querySelector(".undo-record-meta"), `${isolateName(record.who)} at ${formatClock(record.at)}${backCount ? `, ${backCount} already back` : ""}`);
     li.classList.toggle("is-mine", !!record.mine);
     const main = li.querySelector(".undo-record-main");
     const recordTitle = undoRecordTitle(record);
@@ -3440,8 +3541,10 @@ function connectWS(){
 
             if (msg.type === "nickname_ok"){
                 nicknameSavePending = false;
-                localStorage.setItem(NICKNAME_KEY, nicknameSaveValue);
-                showToast(nicknameSaveValue ? `Nickname set: ${nicknameSaveValue}` : "Nickname cleared", "ok");
+                const savedNickname = msg.nickname ?? nicknameSaveValue;
+                localStorage.setItem(NICKNAME_KEY, savedNickname);
+                if (clientNicknameInput.value.trim() === nicknameSaveValue) clientNicknameInput.value = savedNickname;
+                showToast(savedNickname ? `Nickname set: ${isolateName(savedNickname)}` : "Nickname cleared", "ok");
                 if (clientsModalPendingSave && isClientsOpen()) closeClientsModal();
             }
 
@@ -3449,8 +3552,7 @@ function connectWS(){
                 if (msg.op === "set_nickname"){
                     clientsModalPendingSave = false;
                     nicknameSavePending = false;
-                    const friendly = msg.message === "nickname taken" ? "That nickname is already taken" : "Something went wrong";
-                    clientNicknameError.textContent = friendly;
+                    clientNicknameError.textContent = nicknameRefusalText(msg);
                     clientNicknameError.hidden = false;
                     return;
                 }
@@ -3514,7 +3616,20 @@ function connectWS(){
                 stopPolling();
                 unlockUI();
                 refreshStatusOnce();
-                if (msg.nickname_conflict) openClientsModal(true, true);
+                if (msg.names){
+                    nicknameRules = msg.names;
+                    renderNicknameRules();
+                }
+                // every roster key is new after a bridge restart, so the old rows would hang about as strangers who left
+                if (msg.roster_run && msg.roster_run !== clientRosterRun){
+                    if (clientRosterRun !== null) clientRosterMap.clear();
+                    clientRosterRun = msg.roster_run;
+                }
+                const lastNicknameRefusal = msg.nickname_refusal || (msg.nickname_conflict ? { reason: "taken" } : null);
+                // taken can clear up once the other guest leaves, nothing else will until the host changes the rules
+                if (lastNicknameRefusal && lastNicknameRefusal.reason !== "taken") localStorage.removeItem(NICKNAME_KEY);
+                // if (msg.nickname_conflict) openClientsModal(true, true);
+                if (lastNicknameRefusal) openClientsModal(true, lastNicknameRefusal);
                 else if (!localStorage.getItem(NICKNAME_PROMPTED_KEY)) openClientsModal(true);
                 return;
             }

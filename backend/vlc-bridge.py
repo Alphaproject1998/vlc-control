@@ -18,6 +18,10 @@ import logging
 import threading
 import requests
 import secrets
+import hashlib
+import hmac
+import ipaddress
+import unicodedata
 from urllib.parse import quote, unquote, urlparse
 
 try:
@@ -29,7 +33,7 @@ except ImportError:
         tomllib = None  # type: ignore[assignment]
 
 
-VERSION = "0.6.3"
+VERSION = "0.7.0"
 
 
 def _load_config() -> dict:
@@ -76,6 +80,11 @@ _ERROR_REASONS = {
     "nothing_loaded": "nothing is loaded",
     "nothing_to_skip_to": "nothing to skip to",
     "unknown_op": "unknown command",
+    "nickname_list": "that nickname isn't allowed",
+    "nickname_reserved": "that name is reserved",
+    "nickname_symbols": "it has symbols that aren't allowed",
+    "nickname_emoji": "emoji aren't allowed",
+    "nickname_alphabets": "it mixes alphabets in one word",
 }
 _ERROR_OPS = {
     "toggle": "use play/pause",
@@ -103,6 +112,9 @@ _VLC_FAULTS = {
 
 _ITEM_SEPARATOR = "|"
 
+# The log stores values percent-encoded and the tail decodes them, so a control character in a nickname or a file's metadata title would otherwise reach the host's terminal as a live escape code, and a text-direction mark would flip the rest of the line.
+_CONSOLE_UNSAFE_RE = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]")
+
 
 def _tail_format(line: str, item_preview: int = 3) -> str | None:
     parts = line.strip().split(" ")
@@ -127,10 +139,10 @@ def _tail_format(line: str, item_preview: int = 3) -> str | None:
     reason = unquote(kv.get("reason", ""))
 
     def out(tag: str, msg: str) -> str:
-        return f"[{time_str}] [{tag}] {msg}"
+        return _CONSOLE_UNSAFE_RE.sub("", f"[{time_str}] [{tag}] {msg}")
 
     def listed(tag: str, msg: str) -> str:
-        names = [unquote(name) for name in kv.get("items", "").split(_ITEM_SEPARATOR) if name]
+        names = [_CONSOLE_UNSAFE_RE.sub("", unquote(name)) for name in kv.get("items", "").split(_ITEM_SEPARATOR) if name]
         if not names:
             return out(tag, msg)
         indent = " " * (len(out(tag, "")) + 2)
@@ -162,6 +174,8 @@ def _tail_format(line: str, item_preview: int = 3) -> str | None:
         return out("!", f"{identity} couldn't join - all {kv.get('max', '?')} seats taken")
     if etype == "cmd_error":
         detail = _ERROR_REASONS.get(reason) or _VLC_FAULTS.get(reason) or "VLC wouldn't take the command"
+        if kv.get("list"):
+            detail += f" (matched the {unquote(kv['list'])} list)"
         return out("!", f"{identity} tried to {_ERROR_OPS.get(op, op)} - {detail}")
     if etype == "nickname_set":
         return out("*", f"{unquote(kv.get('old', ''))} is now known as {unquote(kv.get('new', ''))}")
@@ -172,6 +186,8 @@ def _tail_format(line: str, item_preview: int = 3) -> str | None:
         return out("~", f"VLC stopped responding - {detail}" if detail else "VLC stopped responding")
     if etype == "vlc_back":
         return out("~", "VLC is responding again")
+    if etype == "filter_warning":
+        return out("!", f"Name filter: {unquote(kv.get('detail', ''))}")
     if etype != "action":
         return unrendered()
 
@@ -303,6 +319,9 @@ def _setup_access_log() -> None:
 _setup_access_log()
 
 CLIENT_ID_STYLE = str(_SYS.get("client_id_style", "numeric")).strip().lower()
+# An IP is nobody else's business, and a whole cid is all it takes to connect as that guest, so the other guests see C-numbers instead.
+# Six characters of a cid aren't enough to connect with, so short_cid is shown as it is.
+GUEST_ID_STYLE = "short_cid" if CLIENT_ID_STYLE == "short_cid" else "numeric"
 ACTION_DEBOUNCE_MS = int(_SYS.get("action_debounce_ms", 250))
 NICKNAME_MAX_LENGTH = int(_SYS.get("nickname_max_length", 24))
 UNDO_HISTORY_SIZE = max(1, int(_SYS.get("undo_history_size", 20)))
@@ -445,6 +464,8 @@ _active: dict[str, set] = {}          # cid -> set(ws)
 _reserved: dict[str, float] = {}      # cid -> expires_at
 _rejected_logged: set[str] = set()    # cids already logged as turned away, cleared once admitted
 _client_meta: dict[str, dict] = {}    # cid -> {nickname, ip, joined_at, left_at, number}
+_known_clients: dict[str, dict] = {}  # cid -> {number, nickname}, outlives the seat for the whole run
+_KNOWN_CLIENTS_CAP = 500
 _client_number_counter = 0
 _lock = threading.Lock()
 
@@ -551,8 +572,8 @@ def _cmd_error_reason(exc: Exception) -> str:
     return type(exc).__name__ if isinstance(exc, requests.RequestException) else str(exc)
 
 
-def _ws_err(ws, op: str, msg: str) -> None:
-    _ws_send_safe(ws, json.dumps({"type": "cmd_error", "op": op, "message": msg}))
+def _ws_err(ws, op: str, msg: str, **extra) -> None:
+    _ws_send_safe(ws, json.dumps({"type": "cmd_error", "op": op, "message": msg, **extra}))
 
 
 def _log_quote(value) -> str:
@@ -571,6 +592,700 @@ def log_event(event_type: str, **kv) -> None:
             s = _log_quote(v)
         parts.append(f"{k}={s}")
     print(" ".join(parts), flush=True)
+
+
+_CID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+_NAMES_CFG = _CFG.get("names", {})
+_NAMES_BOOL_READINGS = {"filter": ("standard", "off"), "protected_names": ("word", "off")}
+
+
+def _names_choice(key: str, allowed: tuple[str, ...], default: str) -> str:
+    value = _NAMES_CFG.get(key, default)
+    if isinstance(value, bool) and key in _NAMES_BOOL_READINGS:
+        on_reading, off_reading = _NAMES_BOOL_READINGS[key]
+        return on_reading if value else off_reading
+    value = str(value).strip().lower()
+    if value in allowed:
+        return value
+    log_event("filter_warning", detail=f"{key} = {value!r} in [names] isn't one of {', '.join(allowed)}, using {default!r}")
+    return default
+
+
+NAMES_FILTER = _names_choice("filter", ("off", "standard", "strict"), "standard")
+NAMES_PROTECTED = _names_choice("protected_names", ("word", "name", "off"), "name")
+NAMES_SYMBOLS = _names_choice("symbols", ("auto", "any", "limited", "none"), "auto")
+if NAMES_SYMBOLS == "auto":
+    NAMES_SYMBOLS = "limited" if NAMES_FILTER == "strict" else "any"
+NAMES_ALLOWED_SYMBOLS = "".join(dict.fromkeys(
+    ch for ch in str(_NAMES_CFG.get("allowed_symbols", "-_.'’!?&"))
+    if not ch.isspace() and unicodedata.category(ch)[0] in "PS"
+))
+NAMES_EMOJI: bool = bool(_NAMES_CFG.get("emoji", True))
+NAMES_MIXED_ALPHABETS = _names_choice("mixed_alphabets", ("auto", "allow", "refuse"), "auto")
+if NAMES_MIXED_ALPHABETS == "auto":
+    NAMES_MIXED_ALPHABETS = "refuse" if NAMES_FILTER == "strict" else "allow"
+NAMES_SHOW_LIST: bool = bool(_NAMES_CFG.get("show_matched_list", False))
+
+# Whole CSI and OSC sequences, so a stripped ESC doesn't leave "[2J" or "]0;title" behind in the name
+_NAME_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]?|\][^\x07\x1b]*(?:\x07|\x1b\\)?|.?)|\x9b[0-?]*[ -/]*[@-~]?|\x9d[^\x07\x1b\x9c]*[\x07\x9c]?")
+_NAME_DROP_CATEGORIES = frozenset({"Cc", "Cf", "Co", "Cs"})
+# Letters that render as nothing, so a name made of them shows up blank in the roster and the log
+_NAME_BLANK_CHARS = frozenset("\u115f\u1160\u3164\uffa0\u2800")
+_NAME_MAX_MARKS = 3
+_NAME_ZWJ = "\u200d"
+# England, Scotland and Wales are a black flag plus invisible tag letters, which would otherwise go with the rest of the Cf characters
+_NAME_FLAG_RE = re.compile("(\U0001f3f4[\U000e0030-\U000e0039\U000e0061-\U000e007a]{2,6}\U000e007f)")
+_NAME_CONFUSABLES = str.maketrans(
+    "АВЕКМНОРСТУХЅІЈӀԚԜҺаеорсухѕіјһԁԛԝӏ"
+    "ΑΒΕΖΗΙΚΜΝΟΡΤΥΧϹͿαικνορυχϲϳ"
+    "ՍՕսօհոց"
+    "ıɩǀɡʏ",
+    "ABEKMHOPCTYXSIJlQWhaeopcyxsijhdqwl"
+    "ABEZHIKMNOPTYXCJaikvopuxcj"
+    "UOuohng"
+    "iilgy",
+)
+_NAME_LIGATURES = str.maketrans({"æ": "ae", "Æ": "AE", "œ": "oe", "Œ": "OE", "ĳ": "ij", "Ĳ": "IJ"})
+_NAME_KEY_CAPITAL_I = str.maketrans("I", "l")
+_NAME_KEY_GLYPHS = str.maketrans("01|$@", "ollsa")
+_NAME_LEET = str.maketrans("0134578@$!|+9", "oieastbasiitg")
+_NAME_LEET_ELL = str.maketrans("1!|", "lll")
+_NAME_LEET_PAIRS = (("|\\|", "n"), ("|<", "k"), ("|)", "d"), ("()", "o"), ("[]", "o"), ("/\\", "a"), ("\\/", "v"))
+_NAME_WILDCARD_RE = re.compile(r"(?<=[^\W\d_])[*#](?=[^\W\d_])")
+_NAME_WORD_RE = re.compile(r"[^\W\d_]+")
+_NAME_CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_NAME_STRETCH_RE = re.compile(r"(.)\1{2,}")
+_NAME_SHAPES = str.maketrans({
+    **dict.fromkeys("([{⟨⟪❨❪❬❮❰⦅⦗⸨〈《【〔〖〘〚﹙﹛﹝｢", "("),
+    **dict.fromkeys(")]}⟩⟫❩❫❭❯❱⦆⦘⸩〉》】〕〗〙〛﹚﹜﹞｣", ")"),
+    **dict.fromkeys("·•‧∙⋅°˚∘◦●⚫⬤◉⊙⦿⊚∗⁎٭*'`´", "."),
+    **dict.fromkeys("‿⁀‗﹍﹎﹏", "_"),
+    **dict.fromkeys("¦│┃ǀ∣❘❙❚", "|"),
+    **dict.fromkeys("═≡⩵⩶━─", "="),
+})
+_NAME_EMOJI_NOISE_RE = re.compile("[\\s\ufe0e\ufe0f\u200d\U0001f3fb-\U0001f3ff]")
+_NAME_LITERAL_RE = re.compile(r"[^\w\s*'\-]|[\d_]")
+_SCRIPT_GROUPS = {"HIRAGANA": "CJK", "KATAKANA": "CJK", "KATAKANA-HIRAGANA": "CJK", "HANGUL": "CJK", "BOPOMOFO": "CJK", "IDEOGRAPHIC": "CJK"}
+_NAME_TAKEN = "nickname taken"
+_NAME_REFUSED = "nickname not allowed"
+
+
+def _is_emoji(ch: str) -> bool:
+    code = ord(ch)
+    if not (0x1F000 <= code <= 0x1FAFF or 0x2600 <= code <= 0x27BF or 0x2B00 <= code <= 0x2BFF or 0x2300 <= code <= 0x23FF):
+        return False
+    return unicodedata.category(ch) in ("So", "Sk")
+
+
+def _is_emoji_piece(ch: str) -> bool:
+    return _is_emoji(ch) or ch in ("\ufe0f", "\u20e3", _NAME_ZWJ) or 0xE0020 <= ord(ch) <= 0xE007F
+
+
+def _name_units(text: str) -> list[str]:
+    units: list[str] = []
+    for index, part in enumerate(_NAME_FLAG_RE.split(text)):
+        if index % 2:
+            units.append(part)
+        else:
+            units.extend(part)
+    return units
+
+
+def _counts_toward_length(ch: str) -> bool:
+    code = ord(ch)
+    return not (unicodedata.category(ch)[0] == "M" or ch == _NAME_ZWJ or 0xE0020 <= code <= 0xE007F or 0x1F3FB <= code <= 0x1F3FF)
+
+
+def _clean_name(raw: str) -> str:
+    text = unicodedata.normalize("NFC", _NAME_ESCAPE_RE.sub("", raw[:NICKNAME_MAX_LENGTH * 8]))
+    if NAMES_SYMBOLS != "any":
+        text = unicodedata.normalize("NFKC", text)
+    units = _name_units(text)
+    kept: list[str] = []
+    marks = 0
+    for index, ch in enumerate(units):
+        if len(ch) > 1:
+            kept.append(ch)
+            marks = 0
+            continue
+        if ch.isspace():
+            ch = " "
+        elif ch == _NAME_ZWJ:
+            if kept and (len(kept[-1]) > 1 or _is_emoji(kept[-1]) or kept[-1] == "\ufe0f") and index + 1 < len(units) and _is_emoji(units[index + 1][0]):
+                kept.append(ch)
+            continue
+        elif ch in _NAME_BLANK_CHARS or unicodedata.category(ch) in _NAME_DROP_CATEGORIES:
+            continue
+        if unicodedata.category(ch) in ("Mn", "Me"):
+            marks += 1
+            if marks > _NAME_MAX_MARKS:
+                continue
+        else:
+            marks = 0
+        kept.append(ch)
+    name = " ".join("".join(kept).split())
+    visible = 0
+    for index, ch in enumerate(name):
+        if _counts_toward_length(ch):
+            visible += 1
+            if visible > NICKNAME_MAX_LENGTH:
+                name = name[:index].rstrip(f" {_NAME_ZWJ}")
+                break
+    if not any(unicodedata.category(ch)[0] in "LNPS" for ch in name):
+        return ""
+    return name
+
+
+def _read_filter_file(path: str) -> tuple[list[str], bool]:
+    entries: list[str] = []
+    replace = False
+    section = "both"
+    first_line = True
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                at_start, first_line = first_line, False
+                if line.startswith("#@"):
+                    directive = line[2:].strip().lower()
+                    if directive == "replace" and at_start:
+                        replace = True
+                    elif directive == "replace":
+                        log_event("filter_warning", detail=f"#@ replace only works as the first line of {path}, ignored")
+                    elif directive in ("both", "strict", "standard"):
+                        section = directive
+                    else:
+                        log_event("filter_warning", detail=f"unknown directive {line} in {path}, ignored")
+                    continue
+                if line and not line.startswith("#") and section in ("both", NAMES_FILTER):
+                    entries.append(line)
+    except FileNotFoundError:
+        return [], False
+    except (OSError, UnicodeDecodeError) as exc:
+        log_event("filter_warning", detail=f"couldn't read {path}: {exc}")
+    return entries, replace
+
+
+def _filter_dirs() -> tuple[str | None, str | None]:
+    here = os.path.dirname(os.path.abspath(__file__))
+    shipped = next(
+        (path for path in (os.path.join(here, "filters"), os.path.join(here, "..", "filters")) if os.path.isdir(path)),
+        None,
+    )
+    config_dir = os.environ.get("VLC_CONTROL_CONFIG_DIR", "")
+    return shipped, os.path.join(config_dir, "filters") if config_dir else None
+
+
+def _layered_filter_entries(relative: str) -> list[str]:
+    shipped_dir, host_dir = _filter_dirs()
+    entries: list[str] = []
+    if shipped_dir:
+        entries, _ = _read_filter_file(os.path.join(shipped_dir, relative))
+    if host_dir:
+        host_entries, replace = _read_filter_file(os.path.join(host_dir, relative))
+        entries = host_entries if replace else entries + host_entries
+    return entries
+
+
+def _config_filter_entries(config_key: str) -> list[str]:
+    extra = _NAMES_CFG.get(config_key) or []
+    return [entry for entry in extra if isinstance(entry, str)] if isinstance(extra, list) else []
+
+
+def _shipped_filter_entries(filename: str) -> list[str]:
+    shipped_dir, _ = _filter_dirs()
+    if not shipped_dir or not os.path.isfile(os.path.join(shipped_dir, filename)):
+        log_event("filter_warning", detail=f"the shipped {filename} is missing, reinstall to get it back")
+    return _layered_filter_entries(filename)
+
+
+def _load_lookalikes() -> dict[int, str]:
+    table = dict(_NAME_CONFUSABLES)
+    for line in _shipped_filter_entries("lookalikes.txt"):
+        parts = line.split()
+        if len(parts) != 2 or len(parts[0]) != 1 or len(parts[1]) != 1 or not parts[1].isascii() or not parts[1].isalpha():
+            log_event("filter_warning", detail=f"lookalikes.txt has a line that isn't one character and the letter it passes for: {line}")
+            continue
+        source, letter = parts
+        table[ord(source)] = letter.upper() if source.isupper() else letter.lower()
+    return table
+
+
+_LOOKALIKES = _load_lookalikes()
+
+
+def _name_bare(name: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", name.translate(_NAME_LIGATURES))
+    bare = "".join(ch for ch in decomposed if unicodedata.category(ch) not in ("Mn", "Me"))
+    return bare.translate(_LOOKALIKES)
+
+
+def _name_fold(name: str) -> str:
+    return _name_bare(name).casefold()
+
+
+def _name_key(bare: str) -> str:
+    folded = bare.casefold().translate(_NAME_KEY_GLYPHS)
+    key = "".join(ch for ch in folded if not ch.isspace() and unicodedata.category(ch)[0] not in "PC")
+    key = key.replace("rn", "m").replace("vv", "w")
+    return key or folded
+
+
+# Every name is read twice, as typed and with each capital I taken for the small l it passes for, and either reading matching is a clash.
+def _name_keys(name: str) -> frozenset[str]:
+    bare = _name_bare(name)
+    return frozenset((_name_key(bare), _name_key(bare.translate(_NAME_KEY_CAPITAL_I))))
+
+
+def _name_keys_of(names) -> frozenset[str]:
+    return frozenset(key for name in names for key in _name_keys(name))
+
+
+def _without_symbols(text: str) -> str:
+    return "".join(ch for ch in text if unicodedata.category(ch)[0] != "S" or ch in "$|")
+
+
+# Symbols and emoji are decoration, so a tick, a heart or a trademark sign after "Host" or "Alice" still reads as Host and Alice.
+# They come off before and after the compatibility decomposition, which spells the trademark sign out as TM but turns a circled H into a plain one.
+# $ and | stay, they're letters in disguise ("H0$t", "A|ice").
+def _name_guard_keys(name: str) -> frozenset[str]:
+    plain = (_without_symbols(name), _without_symbols(unicodedata.normalize("NFKD", name)))
+    return _name_keys_of((name, *(reading for reading in plain if any(ch.isalnum() for ch in reading))))
+
+
+# Host and the banned names are plain words, so digits standing in for letters ("5ystem", "Adm1n") still spell them out.
+# Guests' names are never compared this way, or Sam1 and Sami couldn't sit in the same room.
+def _name_reserved_keys(name: str) -> frozenset[str]:
+    return _name_guard_keys(name) | _name_guard_keys(name.translate(_NAME_LEET))
+
+
+def _join_letter_runs(words: list[str]) -> list[str]:
+    joined: list[str] = []
+    run = ""
+    for word in words:
+        if len(word) == 1:
+            run += word
+            continue
+        if run:
+            joined.append(run)
+            run = ""
+        joined.append(word)
+    if run:
+        joined.append(run)
+    return joined
+
+
+def _wildcard_fills(text: str) -> list[str]:
+    spots = [match.start() for match in _NAME_WILDCARD_RE.finditer(text)][:2]
+    fills = [text]
+    for spot in spots:
+        fills = [f"{fill[:spot]}{vowel}{fill[spot + 1:]}" for fill in fills for vowel in "aeiou"]
+    return fills if spots else []
+
+
+def _name_texts(name: str) -> list[str]:
+    bare = _name_bare(name)
+    texts: list[str] = []
+    for spaced in (bare, _NAME_CAMEL_RE.sub(" ", bare)):
+        folded = spaced.casefold()
+        paired = folded
+        for pair, letter in _NAME_LEET_PAIRS:
+            paired = paired.replace(pair, letter)
+        for text in (folded, paired.translate(_NAME_LEET), paired.translate(_NAME_LEET_ELL).translate(_NAME_LEET)):
+            for candidate in (text, *_wildcard_fills(text)):
+                if candidate not in texts:
+                    texts.append(candidate)
+    return texts
+
+
+def _squeeze_to_one(word: str) -> str:
+    return _NAME_STRETCH_RE.sub(r"\1", word)
+
+
+def _squeeze_to_two(word: str) -> str:
+    return _NAME_STRETCH_RE.sub(r"\1\1", word)
+
+
+def _z_plural(word: str) -> str:
+    return f"{word[:-1]}s" if word.endswith("z") else word
+
+
+# "asssss" and "booobz" are the same words stretched out, so each gets tried squeezed back down.
+# Doubled letters are left alone, squeezing those turns Bonner and Shiite into something they aren't.
+# Each respelling gets its own copy of the exemptions, changed the same way.
+_NAME_RESPELLINGS = (
+    ("as_is", lambda word: word),
+    ("one", _squeeze_to_one),
+    ("two", _squeeze_to_two),
+    ("z", _z_plural),
+    ("one_z", lambda word: _z_plural(_squeeze_to_one(word))),
+    ("two_z", lambda word: _z_plural(_squeeze_to_two(word))),
+)
+
+
+def _name_views(name: str) -> list[tuple[tuple[str, ...], str]]:
+    views: dict[tuple[tuple[str, ...], str], None] = {}
+    for text in _name_texts(name):
+        split = _NAME_WORD_RE.findall(text)
+        glued = [word for word in ("".join(_NAME_WORD_RE.findall(token)) for token in text.split()) if word]
+        for words in (split, _join_letter_runs(split), glued, _join_letter_runs(glued)):
+            if not words:
+                continue
+            original = tuple(words)
+            for respelling, change in _NAME_RESPELLINGS:
+                changed = tuple(change(word) for word in words)
+                if respelling == "as_is" or changed != original:
+                    views.setdefault((changed, respelling), None)
+    return list(views)
+
+
+def _name_symbol_texts(name: str) -> list[str]:
+    plain = unicodedata.normalize("NFKC", name).casefold()
+    folded = _name_fold(name)
+    return list(dict.fromkeys((plain, plain.translate(_NAME_SHAPES), folded, folded.translate(_NAME_SHAPES))))
+
+
+def _name_literal_form(text: str) -> str:
+    return _NAME_EMOJI_NOISE_RE.sub("", unicodedata.normalize("NFKC", text).casefold().translate(_NAME_SHAPES))
+
+
+def _badword_list_names() -> set[str]:
+    names: set[str] = set()
+    for folder in _filter_dirs():
+        lists_dir = os.path.join(folder, "badwords") if folder else ""
+        if lists_dir and os.path.isdir(lists_dir):
+            names |= {entry[:-4] for entry in os.listdir(lists_dir) if entry.endswith(".txt")}
+    return names
+
+
+def _badword_entries() -> list[tuple[str, str]]:
+    available = _badword_list_names()
+    wanted = _NAMES_CFG.get("badword_lists", ["all"])
+    if not isinstance(wanted, list):
+        wanted = ["all"]
+    wanted = [entry for entry in wanted if isinstance(entry, str)]
+    skipped = {entry[1:] for entry in wanted if entry.startswith("-")}
+    picked = sorted(available) if "all" in wanted else [entry for entry in wanted if not entry.startswith("-")]
+    entries: list[tuple[str, str]] = []
+    for name in dict.fromkeys(picked):
+        if name in skipped:
+            continue
+        if name not in available:
+            log_event("filter_warning", detail=f"there's no badword list called {name}, check badword_lists in config.toml or reinstall")
+            continue
+        entries += [(entry, name) for entry in _layered_filter_entries(os.path.join("badwords", f"{name}.txt"))]
+    for name in skipped - available:
+        log_event("filter_warning", detail=f"badword_lists leaves out -{name}, but there's no list called {name}")
+    return entries + [(entry, "custom") for entry in _config_filter_entries("badwords")]
+
+
+def _plural_forms(words: tuple[str, ...]) -> list[tuple[str, ...]]:
+    last = words[-1]
+    forms = [words, words[:-1] + (f"{last}s",)]
+    if last.endswith(("s", "x", "z", "ch", "sh")):
+        forms.append(words[:-1] + (f"{last}es",))
+    elif len(last) > 1 and last.endswith("y") and last[-2] not in "aeiouy":
+        forms.append(words[:-1] + (f"{last[:-1]}ies",))
+    return forms
+
+
+def _new_rule_table() -> dict:
+    return {"word": {}, "prefix": {}, "suffix": {}, "inside": {}, "anywhere": {}}
+
+
+def _add_rule(table: dict, mode: str, words: tuple[str, ...], source: str) -> None:
+    if mode == "word":
+        for form in _plural_forms(words):
+            table["word"].setdefault(form[0], []).append((form, source))
+        return
+    joined = "".join(words)
+    if mode == "suffix":
+        for form in _plural_forms((joined,)):
+            table["suffix"].setdefault(form[0], source)
+        return
+    table[mode].setdefault(joined, source)
+
+
+def _finish_rule_table(table: dict) -> dict:
+    for mode in ("prefix", "suffix", "inside", "anywhere"):
+        table[f"{mode}_lengths"] = sorted({len(pattern) for pattern in table[mode]})
+    return table
+
+
+def _entry_word_forms(text: str) -> list[tuple[str, ...]]:
+    words = _NAME_WORD_RE.findall(_name_fold(text))
+    forms = [tuple(words), tuple(_join_letter_runs(words))] if words else []
+    return list(dict.fromkeys(forms))
+
+
+def _compile_badwords(entries: list[tuple[str, str]]) -> tuple[dict, dict[str, dict], list, list]:
+    rules = _new_rule_table()
+    exempt = {respelling: _new_rule_table() for respelling, _ in _NAME_RESPELLINGS}
+    patterns: list[tuple[re.Pattern, str]] = []
+    literals: list[tuple[str, str]] = []
+    for entry, source in entries:
+        if entry.startswith("re:"):
+            if not entry[3:].strip():
+                continue
+            try:
+                patterns.append((re.compile(entry[3:]), source))
+            except re.error as exc:
+                log_event("filter_warning", detail=f"the {source} list has a pattern that doesn't work, {entry}: {exc}")
+            continue
+        exempting = entry.startswith("!")
+        body = entry[1:] if exempting else entry
+        if _NAME_LITERAL_RE.search(body.replace("*", "")) or not _NAME_WORD_RE.search(body):
+            literal = _name_literal_form(body.strip("*"))
+            if literal and exempting:
+                log_event("filter_warning", detail=f"the {source} list has a clean word with a symbol or number in it, which can't be let off, ignored: {entry}")
+            elif literal:
+                literals.append((literal, source))
+            continue
+        if len(body) > 4 and body.startswith("**") and body.endswith("**"):
+            mode = "anywhere"
+        elif body.startswith("*") and body.endswith("*"):
+            mode = "inside"
+        else:
+            mode = "prefix" if body.endswith("*") else "suffix" if body.startswith("*") else "word"
+        for words in _entry_word_forms(body.strip("*")):
+            if not exempting:
+                _add_rule(rules, mode, words, source)
+                continue
+            # punctuation glues "Cock-a-doodle-doo" into one word in some readings of the name, so a run of clean words is clean joined up too
+            forms = [words, ("".join(words),)] if mode == "word" and len(words) > 1 else [words]
+            for respelling, change in _NAME_RESPELLINGS:
+                for form in forms:
+                    _add_rule(exempt[respelling], mode, tuple(change(word) for word in form), "")
+    return _finish_rule_table(rules), {name: _finish_rule_table(table) for name, table in exempt.items()}, patterns, literals
+
+
+def _rule_spans(words: tuple[str, ...], table: dict):
+    offsets: list[int] = []
+    position = 0
+    for word in words:
+        offsets.append(position)
+        position += len(word)
+    for index, word in enumerate(words):
+        start = offsets[index]
+        for pattern, source in table["word"].get(word, ()):
+            end = index + len(pattern)
+            if words[index:end] == pattern:
+                yield start, offsets[end - 1] + len(words[end - 1]), source
+        for length in table["prefix_lengths"]:
+            if length > len(word):
+                break
+            source = table["prefix"].get(word[:length])
+            if source is not None:
+                yield start, start + length, source
+        for length in table["suffix_lengths"]:
+            if length > len(word):
+                break
+            source = table["suffix"].get(word[-length:])
+            if source is not None:
+                yield start + len(word) - length, start + len(word), source
+        for length in table["inside_lengths"]:
+            if length > len(word):
+                break
+            for offset in range(len(word) - length + 1):
+                source = table["inside"].get(word[offset:offset + length])
+                if source is not None:
+                    yield start + offset, start + offset + length, source
+    squashed = "".join(words)
+    for length in table["anywhere_lengths"]:
+        if length > len(squashed):
+            break
+        for offset in range(len(squashed) - length + 1):
+            source = table["anywhere"].get(squashed[offset:offset + length])
+            if source is not None:
+                yield offset, offset + length, source
+
+
+def _word_rule_hit(views: list[tuple[tuple[str, ...], str]], rules: dict, exempt: dict[str, dict]) -> str | None:
+    for words, respelling in views:
+        clean_spans = None
+        for start, end, source in _rule_spans(words, rules):
+            # an exemption only covers its own letters
+            if clean_spans is None:
+                clean_spans = [(clean_start, clean_end) for clean_start, clean_end, _ in _rule_spans(words, exempt[respelling])]
+            if not any(clean_start <= start and end <= clean_end for clean_start, clean_end in clean_spans):
+                return source
+    return None
+
+
+def _badword_hit(name: str, views: list[tuple[tuple[str, ...], str]] | None = None) -> str | None:
+    for text in _name_symbol_texts(name):
+        for pattern, source in _BADWORD_PATTERNS:
+            if pattern.search(text):
+                return source
+    tight = _name_literal_form(name)
+    for literal, source in _BADWORD_LITERALS:
+        if literal in tight:
+            return source
+    return _word_rule_hit(_name_views(name) if views is None else views, _BADWORDS, _BADWORD_EXEMPT)
+
+
+def _mixes_alphabets(name: str) -> bool:
+    scripts: set[str] = set()
+    for ch in name:
+        category = unicodedata.category(ch)
+        if category[0] == "M" or category == "Lm":
+            continue
+        if category[0] != "L":
+            scripts.clear()
+            continue
+        script = unicodedata.name(ch, "").split(" ", 1)[0]
+        scripts.add(_SCRIPT_GROUPS.get(script, script))
+        if len(scripts) > 1:
+            return True
+    return False
+
+
+def _symbol_refusal(name: str) -> str | None:
+    after_symbol = False
+    for ch in name:
+        if _is_emoji_piece(ch):
+            if not NAMES_EMOJI:
+                return "emoji"
+            after_symbol = False
+            continue
+        if ch == " " or unicodedata.category(ch)[0] in "LMN":
+            after_symbol = False
+            continue
+        if NAMES_SYMBOLS == "any":
+            continue
+        if NAMES_SYMBOLS == "none" or ch not in NAMES_ALLOWED_SYMBOLS or after_symbol:
+            return "symbols"
+        after_symbol = True
+    if NAMES_MIXED_ALPHABETS == "refuse" and _mixes_alphabets(name):
+        return "alphabets"
+    return None
+
+
+_ACTOR_KEYS = _name_keys_of(_ACTOR_IDENTITY.values())
+# Host, VLC and System are what the log calls things nobody in the room did, so they're refused whatever the filter says.
+# By default only as the whole name, protected_names = "word" refuses them as a word anywhere in a name ("The Host", "VLC Bot"), "off" drops it.
+_ACTOR_WORDS, _ACTOR_WORD_EXEMPT, _, _ = _compile_badwords([(label, "reserved") for label in _ACTOR_IDENTITY.values()])
+_ACTOR_NAMES = frozenset(label.casefold() for label in _ACTOR_IDENTITY.values())
+if NAMES_FILTER == "off":
+    _BANNED_KEYS: frozenset[str] = frozenset()
+    _BADWORDS, _BADWORD_EXEMPT, _BADWORD_PATTERNS, _BADWORD_LITERALS = _compile_badwords([])
+else:
+    _BANNED_KEYS = _name_keys_of(_shipped_filter_entries("banned-names.txt") + _config_filter_entries("banned"))
+    _BADWORDS, _BADWORD_EXEMPT, _BADWORD_PATTERNS, _BADWORD_LITERALS = _compile_badwords(_badword_entries())
+_ALLOWED_KEYS = _name_keys_of(_config_filter_entries("allow"))
+
+
+def _looks_like_ip(name: str) -> bool:
+    try:
+        ipaddress.ip_address(unicodedata.normalize("NFKC", name).replace(" ", ""))
+    except ValueError:
+        return False
+    return True
+
+
+def _is_actor_name(nickname: str, views: list[tuple[tuple[str, ...], str]], reserved_keys: frozenset[str]) -> bool:
+    if NAMES_PROTECTED == "off":
+        return False
+    if reserved_keys & _ACTOR_KEYS:
+        return True
+    if NAMES_PROTECTED == "word":
+        return bool(_word_rule_hit(views, _ACTOR_WORDS, _ACTOR_WORD_EXEMPT))
+    # digits stay in, so System32 is a name of its own, while the leet readings still turn 5ystem back into System
+    for text in _name_texts(nickname):
+        compact = "".join(ch for ch in text if ch.isalnum())
+        if compact in _ACTOR_NAMES or _squeeze_to_one(compact) in _ACTOR_NAMES:
+            return True
+    return False
+
+
+def _nickname_verdict(raw: str) -> tuple[str, dict | None]:
+    nickname = _clean_name(raw)
+    if not nickname:
+        return "", None
+    views = _name_views(nickname)
+    reserved_keys = _name_reserved_keys(nickname)
+    if _is_actor_name(nickname, views, reserved_keys):
+        return nickname, {"reason": "reserved", "actor": NAMES_PROTECTED}
+    if CLIENT_ID_STYLE == "ip" and _looks_like_ip(nickname):
+        return nickname, {"reason": "reserved"}
+    if _name_keys(nickname) & _ALLOWED_KEYS:
+        return nickname, None
+    if reserved_keys & _BANNED_KEYS:
+        return nickname, {"reason": "reserved"}
+    matched_list = _badword_hit(nickname, views)
+    if matched_list:
+        return nickname, {"reason": "list", "list": matched_list}
+    problem = _symbol_refusal(nickname)
+    return nickname, ({"reason": problem} if problem else None)
+
+
+def _present_nickname_keys_locked(exclude: str | None = None) -> frozenset[str]:
+    return frozenset(
+        key
+        for other_cid, meta in _client_meta.items()
+        if other_cid != exclude and meta.get("nickname") and (other_cid in _active or other_cid in _reserved)
+        for key in _name_guard_keys(meta["nickname"])
+    )
+
+
+def _nickname_clash_locked(cid: str, nickname: str) -> dict | None:
+    if _name_guard_keys(nickname) & _present_nickname_keys_locked(exclude=cid):
+        return {"reason": "taken"}
+    reserved_keys = _name_reserved_keys(nickname)
+    for other_cid in set(_active) | set(_reserved):
+        if other_cid == cid:
+            continue
+        fallbacks = {_client_fallback_identity_locked(other_cid), _client_fallback_identity_locked(other_cid, for_guests=True)}
+        if reserved_keys & _name_keys_of(fallbacks):
+            return {"reason": "taken"}
+    if GUEST_ID_STYLE == "numeric":
+        own_number = _known_clients.get(cid, {}).get("number")
+        for record in _known_clients.values():
+            if record["number"] != own_number and reserved_keys & _name_keys(f"C{record['number']}"):
+                return {"reason": "reserved"}
+    return None
+
+
+def _nickname_refusal_details(refusal: dict) -> dict:
+    details = {"reason": refusal["reason"]}
+    if refusal.get("actor"):
+        details["actor"] = refusal["actor"]
+    if refusal.get("list") and NAMES_SHOW_LIST:
+        details["list"] = refusal["list"]
+    if refusal["reason"] == "symbols":
+        details["allowed"] = NAMES_ALLOWED_SYMBOLS if NAMES_SYMBOLS == "limited" else ""
+    return details
+
+
+def _names_rules_for_guests() -> dict:
+    return {
+        "symbols": NAMES_SYMBOLS,
+        "allowed": NAMES_ALLOWED_SYMBOLS if NAMES_SYMBOLS == "limited" else "",
+        "emoji": NAMES_EMOJI,
+    }
+
+
+def _log_nickname_refusal(cid: str, identity: str, refusal: dict) -> None:
+    reason = refusal["reason"]
+    if reason != "taken":
+        # never the attempted name, the host doesn't need it in their console
+        log_event("cmd_error", cid=cid, identity=identity, op="set_nickname", reason=f"nickname_{reason}", list=refusal.get("list"))
+
+
+def _refuse_nickname(ws, cid: str, identity: str, refusal: dict) -> None:
+    reason = refusal["reason"]
+    _log_nickname_refusal(cid, identity, refusal)
+    _ws_err(ws, "set_nickname", _NAME_TAKEN if reason == "taken" else _NAME_REFUSED, **_nickname_refusal_details(refusal))
+
+
+def _set_nickname_locked(cid: str, nickname: str | None) -> None:
+    _client_meta[cid]["nickname"] = nickname
+    known = _known_clients.get(cid)
+    if known is not None:
+        known["nickname"] = nickname
 
 
 def require_token() -> None:
@@ -619,39 +1334,55 @@ def _client_real_ip() -> str:
     return addr
 
 
-def _ensure_client_meta_locked(cid: str) -> dict:
+def _next_client_number_locked() -> int:
     global _client_number_counter
+    _client_number_counter += 1
+    if GUEST_ID_STYLE == "numeric":
+        # a guest already calling themselves C7 would otherwise end up beside a real C7
+        taken = _present_nickname_keys_locked()
+        while _name_keys(f"C{_client_number_counter}") & taken:
+            _client_number_counter += 1
+    return _client_number_counter
+
+
+def _ensure_client_meta_locked(cid: str) -> dict:
     meta = _client_meta.get(cid)
-    if meta is None:
-        _client_number_counter += 1
-        meta = {"nickname": None, "ip": _client_real_ip(), "joined_at": _now(), "number": _client_number_counter}
-        _client_meta[cid] = meta
+    if meta is not None:
+        return meta
+    known = _known_clients.pop(cid, None)
+    number = known["number"] if known else _next_client_number_locked()
+    meta = {"nickname": None, "ip": _client_real_ip(), "joined_at": _now(), "number": number}
+    _client_meta[cid] = meta
+    _known_clients[cid] = {"number": number, "nickname": known["nickname"] if known else None}
+    while len(_known_clients) > _KNOWN_CLIENTS_CAP:
+        _known_clients.pop(next(iter(_known_clients)))
     return meta
 
 
-def _client_fallback_identity_locked(cid: str) -> str:
-    if CLIENT_ID_STYLE == "ip":
+def _client_fallback_identity_locked(cid: str, for_guests: bool = False) -> str:
+    style = GUEST_ID_STYLE if for_guests else CLIENT_ID_STYLE
+    if style == "ip":
         return _client_meta.get(cid, {}).get("ip") or cid
-    if CLIENT_ID_STYLE == "short_cid":
+    if style == "short_cid":
         return cid[:6]
-    if CLIENT_ID_STYLE == "cid":
+    if style == "cid":
         return cid
-    number = _client_meta.get(cid, {}).get("number")
+    number = (_client_meta.get(cid) or _known_clients.get(cid) or {}).get("number")
     if number:
         return f"C{number}"
-    return cid
+    return cid[:6] if for_guests else cid
 
 
-def _client_identity_locked(cid: str) -> str:
+def _client_identity_locked(cid: str, for_guests: bool = False) -> str:
     meta = _client_meta.get(cid)
     if meta and meta.get("nickname"):
         return meta["nickname"]
-    return _client_fallback_identity_locked(cid)
+    return _client_fallback_identity_locked(cid, for_guests)
 
 
-def _client_identity(cid: str) -> str:
+def _client_identity(cid: str, for_guests: bool = False) -> str:
     with _lock:
-        return _client_identity_locked(cid)
+        return _client_identity_locked(cid, for_guests)
 
 
 def _log_client_leave(cid: str) -> None:
@@ -665,7 +1396,16 @@ def _log_client_leave(cid: str) -> None:
         log_event("client_leave", cid=cid, identity=identity, reserved_for=int(GRACE_SECONDS))
 
 
-def _client_roster_locked() -> list[dict]:
+_ROSTER_KEY_SECRET = secrets.token_bytes(16)
+_ROSTER_RUN = secrets.token_hex(4)
+
+
+# A cid is all it takes to connect as that guest, so the roster goes by a stand-in that can't be turned back into one.
+def _roster_key(cid: str) -> str:
+    return hmac.new(_ROSTER_KEY_SECRET, cid.encode(), hashlib.sha256).hexdigest()[:16]
+
+
+def _client_roster_locked() -> list[tuple[str, dict]]:
     now = _now()
     cids = sorted(
         set(_active) | set(_reserved),
@@ -675,8 +1415,8 @@ def _client_roster_locked() -> list[dict]:
     for cid in cids:
         meta = _client_meta.get(cid, {})
         entry = {
-            "cid": cid,
-            "identity": _client_identity_locked(cid),
+            "key": _roster_key(cid),
+            "identity": _client_identity_locked(cid, for_guests=True),
             "nickname": meta.get("nickname"),
             "reserved": cid in _reserved,
             "joined_at": meta.get("joined_at", now),
@@ -685,8 +1425,12 @@ def _client_roster_locked() -> list[dict]:
             left_at = meta.get("left_at", now)
             entry["left_at"] = left_at
             entry["reserved_until"] = left_at + GRACE_SECONDS
-        roster.append(entry)
+        roster.append((cid, entry))
     return roster
+
+
+def _roster_for(roster: list[tuple[str, dict]], for_cid: str) -> list[dict]:
+    return [dict(entry, you=cid == for_cid) for cid, entry in roster]
 
 
 def _occupied_count_locked(now: float) -> int:
@@ -721,11 +1465,26 @@ def _can_admit_locked(cid: str, now: float) -> tuple[bool, str]:
     return False, "server full"
 
 
+def _remembered_identity_locked(cid: str) -> str | None:
+    known = _known_clients.get(cid)
+    if not known:
+        return None
+    nickname = known.get("nickname")
+    if nickname and not _name_guard_keys(nickname) & _present_nickname_keys_locked():
+        return nickname
+    if CLIENT_ID_STYLE == "ip":
+        return None
+    return _client_fallback_identity_locked(cid)
+
+
 def _log_reject_once_locked(cid: str, occupied_count: int, cooldown: int) -> None:
     if cid in _rejected_logged:
         return
     _rejected_logged.add(cid)
-    identity = _client_identity_locked(cid) if cid in _client_meta else _client_real_ip()
+    if cid in _client_meta:
+        identity = _client_identity_locked(cid)
+    else:
+        identity = _remembered_identity_locked(cid) or _client_real_ip()
     log_event("client_reject", cid=cid, identity=identity, reason="server_full",
               clients=occupied_count, max=MAX_CLIENTS, cooldown=cooldown)
 
@@ -769,26 +1528,23 @@ def broadcast_clients() -> None:
     now = time.monotonic()
     with _lock:
         occupied_count = _occupied_count_locked(now)
-        payload = json.dumps({
-            "type": "clients",
-            "data": {
-                "clients": occupied_count,
-                "max": MAX_CLIENTS,
-                "open": occupied_count < MAX_CLIENTS,
-                "cooldown": _seconds_until_next_seat_opens_locked(now),
-                "grace": int(GRACE_SECONDS),
-                "now": _now(),
-                "list": _client_roster_locked(),
-            }
-        })
-        all_ws = []
-        for ws_set in _active.values():
-            all_ws.extend(list(ws_set))
+        data = {
+            "clients": occupied_count,
+            "max": MAX_CLIENTS,
+            "open": occupied_count < MAX_CLIENTS,
+            "cooldown": _seconds_until_next_seat_opens_locked(now),
+            "grace": int(GRACE_SECONDS),
+            "now": _now(),
+        }
+        roster = _client_roster_locked()
+        targets = [(target_cid, list(ws_set)) for target_cid, ws_set in _active.items()]
 
     dead = []
-    for ws in all_ws:
-        if not _ws_send_safe(ws, payload):
-            dead.append(ws)
+    for target_cid, ws_list in targets:
+        payload = json.dumps({"type": "clients", "data": {**data, "list": _roster_for(roster, target_cid)}})
+        for ws in ws_list:
+            if not _ws_send_safe(ws, payload):
+                dead.append(ws)
 
     if not dead:
         return
@@ -1065,8 +1821,9 @@ def broadcaster_loop() -> None:
                         suppress_secondary = True
                     else:
                         suppress_secondary = resumed_from_stopped
-                        log_event("action", who="host", identity="Host",
-                                  op=_playback_op(prev_state, new_state))
+                        if not (track_changed and prev_state == "paused" and new_state == "playing"):
+                            log_event("action", who="host", identity="Host",
+                                      op=_playback_op(prev_state, new_state))
 
                 if not suppress_secondary and track_changed:
                     if pending and pending["op"] in _TRACK_OPS:
@@ -1277,7 +2034,7 @@ def _undo_message(for_cid: str) -> str:
             {
                 "id": record["id"],
                 "op": record["op"],
-                "who": record["identity"],
+                "who": record["shown_as"],
                 "host": record["cid"] is None,
                 "mine": record["cid"] is not None and record["cid"] == for_cid,
                 "at": record["at"],
@@ -1324,12 +2081,14 @@ def _record_removal(cid: str | None, op: str, entries: list[dict]) -> None:
     if not PLAYLIST_UNDO or not entries:
         return
     identity = _client_identity(cid) if cid else "Host"
+    shown_as = _client_identity(cid, for_guests=True) if cid else "Host"
     with _undo_lock:
         _undo_record_counter += 1
         _undo_history.append({
             "id": _undo_record_counter,
             "cid": cid,
             "identity": identity,
+            "shown_as": shown_as,
             "op": op,
             "at": _now(),
             "items": [dict(entry, key=key) for key, entry in enumerate(entries)],
@@ -1453,8 +2212,9 @@ def playlist_remove():
         except Exception:
             failed.append(playlist_id)
 
-    if not removed and masking:
-        _clear_pending()
+    if not removed:
+        if masking:
+            _clear_pending()
     elif len(removed) == 1:
         log_event("action", who="web", cid=cid, identity=_client_identity(cid), op="playlist_remove",
                   value=(names[removed[0]] or removed[0]))
@@ -1823,6 +2583,8 @@ def files_play():
 def clients():
     require_token()
     cid = request.args.get("cid", "").strip()
+    if cid and not _CID_RE.fullmatch(cid):
+        abort(400)
 
     now = time.monotonic()
     with _lock:
@@ -1885,6 +2647,11 @@ def _resolve_action_buffer(op: str, vlc_command: str) -> None:
     except Exception as exc:
         _clear_pending()
         log_event("cmd_error", cid=winner, identity=_client_identity(winner), op=op, reason=_cmd_error_reason(exc))
+        message = "vlc unreachable" if isinstance(exc, requests.RequestException) else "failed"
+        with _lock:
+            targets = [ws for candidate in candidates for ws in _active.get(candidate, ())]
+        for ws in targets:
+            _ws_err(ws, op, message)
         return
 
     if op == "stop":
@@ -1966,25 +2733,22 @@ def _dispatch_ws_cmd(ws, cid: str, data: dict) -> None:
             _set_playback_mode(cid, "random", mode, {"random": mode == "on"})
 
         elif op == "set_nickname":
-            nickname = str(data.get("nickname") or "").strip()[:NICKNAME_MAX_LENGTH]
-            taken = False
+            raw = data.get("nickname")
+            nickname, refusal = _nickname_verdict(raw if isinstance(raw, str) else "")
             with _lock:
                 meta = _ensure_client_meta_locked(cid)
                 old_nickname = meta.get("nickname")
-                if nickname:
-                    taken = any(
-                        other_cid != cid and (other_meta.get("nickname") or "").lower() == nickname.lower()
-                        for other_cid, other_meta in _client_meta.items()
-                        if other_cid in _active or other_cid in _reserved
-                    )
-                changed = not taken and (nickname or None) != old_nickname
+                if nickname and not refusal:
+                    refusal = _nickname_clash_locked(cid, nickname)
+                changed = not refusal and (nickname or None) != old_nickname
                 if changed:
                     fallback = _client_fallback_identity_locked(cid)
                     old_display = old_nickname or fallback
                     new_display = nickname or fallback
-                    meta["nickname"] = nickname or None
-            if taken:
-                _ws_err(ws, op, "nickname taken")
+                    _set_nickname_locked(cid, nickname or None)
+                identity = _client_identity_locked(cid)
+            if refusal:
+                _refuse_nickname(ws, cid, identity, refusal)
                 return
             if changed:
                 log_event("nickname_set" if nickname else "nickname_clear",
@@ -2150,59 +2914,60 @@ def ws_route(ws):
         return
 
     cid = request.args.get("cid", "").strip()
-    if not cid:
+    if not _CID_RE.fullmatch(cid):
         try:
-            ws.send(json.dumps({"type": "error", "message": "missing cid"}))
+            ws.send(json.dumps({"type": "error", "message": "bad cid" if cid else "missing cid"}))
         except Exception:
             pass
         return
 
-    nickname_hint = request.args.get("nickname", "").strip()[:NICKNAME_MAX_LENGTH]
+    hint, hint_refusal = _nickname_verdict(request.args.get("nickname", ""))
 
     now = time.monotonic()
+    rejection = None
     with _lock:
         ok, reason = _can_admit_locked(cid, now)
-        occupied_count = _occupied_count_locked(now)
-        cooldown = _seconds_until_next_seat_opens_locked(now)
-
         if not ok:
-            try:
-                ws.send(json.dumps({
-                    "type": "clients",
-                    "data": {
-                        "clients": occupied_count,
-                        "max": MAX_CLIENTS,
-                        "open": False,
-                        "cooldown": cooldown,
-                        "grace": int(GRACE_SECONDS),
-                        "now": _now(),
-                    }
-                }))
-                ws.send(json.dumps({"type": "error", "message": "server full"}))
-                _log_reject_once_locked(cid, occupied_count, cooldown)
-            except Exception:
-                pass
-            return
+            occupied_count = _occupied_count_locked(now)
+            cooldown = _seconds_until_next_seat_opens_locked(now)
+            _log_reject_once_locked(cid, occupied_count, cooldown)
+            rejection = json.dumps({
+                "type": "clients",
+                "data": {
+                    "clients": occupied_count,
+                    "max": MAX_CLIENTS,
+                    "open": False,
+                    "cooldown": cooldown,
+                    "grace": int(GRACE_SECONDS),
+                    "now": _now(),
+                }
+            })
+        else:
+            ws._send_lock = threading.Lock()
+            if cid not in _active:
+                _active[cid] = set()
+            _active[cid].add(ws)
+            _reserved.pop(cid, None)
+            meta = _ensure_client_meta_locked(cid)
+            if not hint or meta.get("nickname"):
+                hint_refusal = None
+            elif not hint_refusal:
+                hint_refusal = _nickname_clash_locked(cid, hint)
+                if not hint_refusal:
+                    _set_nickname_locked(cid, hint)
+            if reason != "already-active":
+                log_event("client_join", cid=cid, identity=_client_identity_locked(cid), reason=reason)
 
-        ws._send_lock = threading.Lock()
-        if cid not in _active:
-            _active[cid] = set()
-        _active[cid].add(ws)
-        _reserved.pop(cid, None)
-        meta = _ensure_client_meta_locked(cid)
-        nickname_conflict = False
-        if nickname_hint and not meta.get("nickname"):
-            taken = any(
-                other_cid != cid and (other_meta.get("nickname") or "").lower() == nickname_hint.lower()
-                for other_cid, other_meta in _client_meta.items()
-                if other_cid in _active or other_cid in _reserved
-            )
-            if taken:
-                nickname_conflict = True
-            else:
-                meta["nickname"] = nickname_hint
-        if reason != "already-active":
-            log_event("client_join", cid=cid, identity=_client_identity_locked(cid), reason=reason)
+    if rejection:
+        try:
+            ws.send(rejection)
+            ws.send(json.dumps({"type": "error", "message": "server full"}))
+        except Exception:
+            pass
+        return
+
+    if hint_refusal:
+        _log_nickname_refusal(cid, _client_identity(cid), hint_refusal)
 
     sid = secrets.token_urlsafe(18)
     with _sessions_lock:
@@ -2211,9 +2976,16 @@ def ws_route(ws):
     broadcast_clients()
 
     try:
-        _ws_send_safe(ws, json.dumps({"type": "auth", "sid": sid, "nickname_conflict": nickname_conflict}))
+        _ws_send_safe(ws, json.dumps({
+            "type": "auth",
+            "sid": sid,
+            "nickname_conflict": bool(hint_refusal),
+            "nickname_refusal": _nickname_refusal_details(hint_refusal) if hint_refusal else None,
+            "names": _names_rules_for_guests(),
+            "roster_run": _ROSTER_RUN,
+        }))
         with _lock:
-            roster = _client_roster_locked()
+            roster = _roster_for(_client_roster_locked(), cid)
         _ws_send_safe(ws, json.dumps({
             "type": "clients",
             "data": {
